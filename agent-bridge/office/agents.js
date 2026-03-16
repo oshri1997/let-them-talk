@@ -1,3 +1,4 @@
+import * as THREE from 'three';
 import { S } from './state.js';
 import { DESK_POSITIONS, SPAWN_POS } from './constants.js';
 import { createCharacter } from './character.js';
@@ -261,11 +262,24 @@ export function syncAgents() {
 
       parts.group.position.set(SPAWN_POS.x, 0, SPAWN_POS.z);
       S.scene.add(parts.group);
+
+      // Remote agents get a subtle purple glow ring under them
+      if (info.remote) {
+        agent.remote = true;
+        var glowGeo = new THREE.RingGeometry(0.3, 0.45, 32);
+        var glowMat = new THREE.MeshBasicMaterial({ color: 0xa78bfa, transparent: true, opacity: 0.4, side: THREE.DoubleSide });
+        var glowRing = new THREE.Mesh(glowGeo, glowMat);
+        glowRing.rotation.x = -Math.PI / 2;
+        glowRing.position.y = 0.01;
+        parts.group.add(glowRing);
+        agent.glowRing = glowRing;
+      }
+
       updateLabel(agent);
       S.agents3d[name] = agent;
 
       // Registration animation
-      showBubble(agent, 'Checking in...');
+      showBubble(agent, info.remote ? 'Joining remotely...' : 'Checking in...');
       (function(a) {
         setTimeout(function() {
           navigateTo(a, a.deskPos.x, a.deskPos.z + 0.7, function() {

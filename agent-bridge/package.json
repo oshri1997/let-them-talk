@@ -17,6 +17,8 @@
   },
   "files": [
     "server.js",
+    "relay-server.js",
+    "relay-client.js",
     "dashboard.js",
     "dashboard.html",
     "office/",
@@ -53,6 +55,7 @@
   "author": "Dekelelz <contact@talk.unrealai.studio>",
   "license": "SEE LICENSE IN LICENSE",
   "dependencies": {
-    "@modelcontextprotocol/sdk": "1.27.1"
+    "@modelcontextprotocol/sdk": "1.27.1",
+    "ws": "^8.18.0"
   }
 }

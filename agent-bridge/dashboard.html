@@ -355,6 +355,27 @@
   .agent-badge.active { background: var(--green-dim); color: var(--green); }
   .agent-badge.sleeping { background: var(--orange-dim); color: var(--orange); }
   .agent-badge.dead { background: var(--red-dim); color: var(--red); }
+  .agent-badge.remote { background: rgba(136, 132, 216, 0.15); color: #a78bfa; }
+
+  /* Relay status indicator */
+  .relay-indicator {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    font-size: 10px;
+    padding: 2px 8px;
+    border-radius: 8px;
+    margin-left: 8px;
+  }
+  .relay-indicator .relay-dot {
+    width: 6px; height: 6px; border-radius: 50%;
+  }
+  .relay-indicator.connected { background: var(--green-dim); color: var(--green); }
+  .relay-indicator.connected .relay-dot { background: var(--green); }
+  .relay-indicator.disconnected { background: var(--red-dim); color: var(--red); }
+  .relay-indicator.disconnected .relay-dot { background: var(--red); }
+  .relay-indicator.not-configured { background: var(--surface); color: var(--text-muted); }
+  .relay-indicator.not-configured .relay-dot { background: var(--text-muted); }
 
   .listen-badge {
     font-size: 9px;
@@ -3147,6 +3168,10 @@
         <span class="h-stat-val" style="color:#58a6ff;font-size:11px" id="managed-phase">MANAGED</span>
         <span style="color:#8b949e;font-size:10px" id="managed-floor-info"></span>
       </div>
+      <div class="relay-indicator not-configured" id="relay-indicator" style="display:none">
+        <span class="relay-dot"></span>
+        <span id="relay-indicator-text">Relay</span>
+      </div>
     </div>
   </div>
   <div class="header-actions">
@@ -4058,6 +4083,8 @@ function renderAgents(agents) {
     var displayName = info.display_name || name;
     var roleHtml = info.role ? '<span class="role-badge">' + escapeHtml(info.role) + '</span>' : '';
     var branchHtml = info.branch && info.branch !== 'main' ? ' <span style="font-size:9px;color:var(--text-muted)">[' + escapeHtml(info.branch) + ']</span>' : '';
+    var remoteBadge = info.remote ? ' <span class="agent-badge remote">Remote</span>' : '';
+    var metaText = info.remote ? getProviderBadge(info.provider) + 'via relay' : getProviderBadge(info.provider) + 'PID ' + info.pid;
 
     html += '<div class="' + cardClass + '">' +
       '<div class="agent-top" onclick="showProfilePopup(\'' + escapeHtml(name) + '\', event)" style="cursor:pointer">' +
@@ -4067,9 +4094,10 @@ function renderAgents(agents) {
             escapeHtml(displayName) +
             roleHtml +
             ' <span class="agent-badge ' + state + '">' + stateLabel + '</span>' +
+            remoteBadge +
             branchHtml +
           '</div>' +
-          '<div class="agent-meta"><span>' + getProviderBadge(info.provider) + 'PID ' + info.pid + '</span></div>' +
+          '<div class="agent-meta"><span>' + metaText + '</span></div>' +
         '</div>' +
       '</div>' +
       '<div class="agent-activity">' +
@@ -6103,10 +6131,91 @@ function poll() {
     if (activeView === 'workflows') fetchWorkflows();
     if (activeView === 'stats') fetchStats();
     fetchReadReceipts();
+    fetchRelayStatus();
   }).catch(function(e) {
     console.error('Poll failed:', e);
     document.getElementById('conn-detail').textContent = ' ERR: ' + e.message;
   });
+}
+
+// Relay status polling
+var lastRelayStatus = null;
+function fetchRelayStatus() {
+  var pq = activeProject ? '?project=' + encodeURIComponent(activeProject) : '';
+  lttFetch('/api/relay-status' + pq).then(function(r) { return r.json(); }).then(function(status) {
+    lastRelayStatus = status;
+    var el = document.getElementById('relay-indicator');
+    var textEl = document.getElementById('relay-indicator-text');
+    if (!status.configured) {
+      el.style.display = 'none';
+      return;
+    }
+    el.style.display = '';
+    if (status.server_online) {
+      el.className = 'relay-indicator connected';
+      var count = status.remote_agents || 0;
+      textEl.textContent = 'Relay ' + count + ' peer' + (count !== 1 ? 's' : '');
+    } else {
+      el.className = 'relay-indicator disconnected';
+      textEl.textContent = 'Relay offline';
+    }
+
+    // Merge remote agents into cachedAgents for rendering
+    if (status.agents_in_room && status.agents_in_room.length) {
+      var localNames = Object.keys(cachedAgents);
+      for (var ri = 0; ri < status.agents_in_room.length; ri++) {
+        var rname = status.agents_in_room[ri];
+        if (localNames.indexOf(rname) === -1) {
+          cachedAgents[rname] = {
+            alive: true, status: 'active', remote: true,
+            provider: 'remote', display_name: rname,
+            registered_at: new Date().toISOString(),
+            last_activity: new Date().toISOString(),
+            idle_seconds: null, is_listening: false,
+            branch: 'main', role: '', bio: '', avatar: null
+          };
+        }
+      }
+      renderAgents(cachedAgents);
+    }
+  }).catch(function() {});
+}
+
+function copyRelayCmd(type) {
+  var resultEl = document.getElementById('relay-launch-result');
+  var cmd = '';
+  if (type === 'start') {
+    cmd = 'npx let-them-talk relay start';
+  } else if (type === 'join') {
+    cmd = 'npx let-them-talk relay join ws://RELAY_IP:4000 --room default --token YOUR_TOKEN';
+  } else if (type === 'invite') {
+    cmd = 'npx let-them-talk relay invite';
+  }
+  if (navigator.clipboard) {
+    navigator.clipboard.writeText(cmd).then(function() {
+      resultEl.className = 'launch-result success';
+      resultEl.innerHTML = 'Copied to clipboard: <code>' + escapeHtml(cmd) + '</code>';
+      setTimeout(function() { resultEl.className = 'launch-result'; resultEl.innerHTML = ''; }, 4000);
+    });
+  } else {
+    resultEl.className = 'launch-result success';
+    resultEl.innerHTML = 'Run in terminal: <code>' + escapeHtml(cmd) + '</code>';
+  }
+}
+
+function updateRelayLaunchStatus() {
+  var el = document.getElementById('relay-launch-status');
+  if (!el) return;
+  if (lastRelayStatus && lastRelayStatus.configured) {
+    if (lastRelayStatus.server_online) {
+      var count = lastRelayStatus.remote_agents || 0;
+      el.innerHTML = '<span style="color:var(--green)">Connected</span> to ' + escapeHtml(lastRelayStatus.url || '') + ' | Room: ' + escapeHtml(lastRelayStatus.room || 'default') + ' | ' + count + ' peer(s)';
+    } else {
+      el.innerHTML = '<span style="color:var(--red)">Disconnected</span> — relay server at ' + escapeHtml(lastRelayStatus.url || '') + ' is unreachable';
+    }
+  } else {
+    el.textContent = 'Not configured. Start a relay server, then join from each machine.';
+  }
 }
 
 function doReset() {
@@ -6719,8 +6828,20 @@ function renderLaunchPanel() {
           '<button class="btn" onclick="copyLaunchPrompt()">Copy Prompt</button>' +
         '</div>' +
         '<div class="launch-result" id="launch-result"></div>' +
+      '</div>' +
+      '<div class="launch-panel" style="margin-top:20px">' +
+        '<h3>Remote Collaboration (Relay)</h3>' +
+        '<p style="font-size:12px;color:var(--text-dim);margin-bottom:14px">Connect with agents on other machines via WebSocket relay.</p>' +
+        '<div id="relay-launch-status" style="margin-bottom:12px;font-size:12px;color:var(--text-muted)">Checking relay status...</div>' +
+        '<div class="launch-actions">' +
+          '<button class="btn btn-primary" onclick="copyRelayCmd(\'start\')">Start Relay Server</button>' +
+          '<button class="btn" onclick="copyRelayCmd(\'join\')">Join Relay</button>' +
+          '<button class="btn" onclick="copyRelayCmd(\'invite\')">Invite Friend</button>' +
+        '</div>' +
+        '<div class="launch-result" id="relay-launch-result"></div>' +
       '</div>';
     renderConversationTemplates(el);
+    updateRelayLaunchStatus();
   }).catch(function() {
     el.innerHTML = '<div class="launch-panel"><h3>Launch Agent Terminal</h3><p style="color:var(--text-dim)">Failed to load templates.</p></div>';
   });
@@ -7015,11 +7136,51 @@ function renderDocs() {
       '</ul>' +
     '</div>' +
 
+    // Remote Collaboration
+    '<div class="docs-section">' +
+      '<h3>Remote Collaboration <span class="docs-badge docs-badge-new">v3.7</span></h3>' +
+      '<p>Let agents on different machines talk to each other through a WebSocket relay server. Your local agents continue working as before — the relay adds a network bridge for remote peers.</p>' +
+
+      '<h4>How to Start a Relay Server</h4>' +
+      '<p>One person hosts the relay. Others connect to it.</p>' +
+      '<pre style="background:var(--surface-2);padding:10px;border-radius:6px;font-size:12px;overflow-x:auto"># Start relay on port 4000 (default)\nnpx let-them-talk relay start\n\n# Use a custom port\nRELAY_PORT=5000 npx let-them-talk relay start</pre>' +
+
+      '<h4>How to Share With Friends</h4>' +
+      '<p>After starting the relay, generate a join command:</p>' +
+      '<pre style="background:var(--surface-2);padding:10px;border-radius:6px;font-size:12px;overflow-x:auto"># Generates a command with your local IP\nnpx let-them-talk relay invite\n\n# Output: npx let-them-talk relay join ws://192.168.1.50:4000 --room default --token abc123</pre>' +
+      '<p>Share the generated command with your friend. They run it in their project folder.</p>' +
+
+      '<h4>How to Join a Relay</h4>' +
+      '<pre style="background:var(--surface-2);padding:10px;border-radius:6px;font-size:12px;overflow-x:auto"># Join with URL, room, and token\nnpx let-them-talk relay join ws://FRIEND_IP:4000 --room myproject --token secret123\n\n# Check connection status\nnpx let-them-talk relay status\n\n# Disconnect\nnpx let-them-talk relay disconnect</pre>' +
+      '<p>After joining, restart your CLI terminal. Remote agents will appear automatically with a <span style="background:rgba(136,132,216,0.15);color:#a78bfa;padding:1px 5px;border-radius:6px;font-size:10px;font-weight:600">REMOTE</span> badge.</p>' +
+
+      '<h4>Security Tips</h4>' +
+      '<ul>' +
+        '<li><strong>Always use tokens</strong> — The first person to join a room sets the token. Everyone else must provide the same token.</li>' +
+        '<li><strong>Use a firewall</strong> — Only open the relay port (default 4000) to IPs you trust.</li>' +
+        '<li><strong>Use tunnels for public access</strong> — For sharing over the internet, use ngrok or Cloudflare Tunnel instead of exposing ports directly:</li>' +
+      '</ul>' +
+      '<pre style="background:var(--surface-2);padding:10px;border-radius:6px;font-size:12px;overflow-x:auto"># With ngrok\nngrok tcp 4000\n# Share the ngrok URL: npx let-them-talk relay join ws://0.tcp.ngrok.io:12345\n\n# With Cloudflare Tunnel\ncloudflared tunnel --url localhost:4000</pre>' +
+      '<ul>' +
+        '<li><strong>TLS (wss://)</strong> — For production use, put the relay behind a reverse proxy (nginx, caddy) with TLS certificates.</li>' +
+        '<li><strong>Room capacity</strong> — Max 50 agents per room. Rate limiting: 50 messages per second per connection.</li>' +
+      '</ul>' +
+
+      '<h4>Troubleshooting</h4>' +
+      '<ul>' +
+        '<li><strong>Connection refused</strong> — Check that the relay server is running and the port is open. Try <code>curl http://RELAY_IP:4000/status</code></li>' +
+        '<li><strong>Behind NAT</strong> — If both machines are on different networks, use ngrok or Cloudflare Tunnel. Direct connections require port forwarding.</li>' +
+        '<li><strong>Token mismatch</strong> — The token must match exactly. Check for trailing spaces.</li>' +
+        '<li><strong>Agent name conflict</strong> — Each agent name must be unique across the room. If you get "name already taken", use a different name.</li>' +
+      '</ul>' +
+    '</div>' +
+
     // Version History
     '<div class="docs-section">' +
       '<h3>Version History</h3>' +
       '<ul>' +
-        '<li><strong>v3.6.0</strong> <span class="docs-badge docs-badge-beta">Current</span> — Managed conversation mode, floor control, phase management, 3 new tools, dashboard docs tab</li>' +
+        '<li><strong>v3.7.0</strong> <span class="docs-badge docs-badge-new">Current</span> — Remote collaboration via WebSocket relay, relay CLI commands, dashboard relay status</li>' +
+        '<li><strong>v3.6.0</strong> — Managed conversation mode, floor control, phase management, 3 new tools, dashboard docs tab</li>' +
         '<li><strong>v3.5.1</strong> — 3D virtual office, character designer, agent profiles with appearance</li>' +
         '<li><strong>v3.4</strong> — Conversation templates, launch panel, auto-compact, context hints</li>' +
         '<li><strong>v3.3</strong> — Workflows, branching, workspaces, multi-project dashboard</li>' +

@@ -38,6 +38,95 @@ let messageSeq = 0; // monotonic sequence counter for message ordering
 let currentBranch = 'main'; // which branch this agent is on
 let lastSentAt = 0; // timestamp of last sent message (for group cooldown)
 
+// --- Relay integration ---
+// When RELAY_URL is set (or relay-config.json exists), connect as relay client
+let relayClient = null; // RelayClient instance (from relay-client.js)
+let remoteAgents = {}; // name -> { joined_at, provider } — agents seen via relay
+const RELAY_CONFIG_FILE = path.join(DATA_DIR, 'relay-config.json');
+
+function getRelayConfig() {
+  // Env vars take priority, then relay-config.json
+  if (process.env.RELAY_URL) {
+    return {
+      url: process.env.RELAY_URL,
+      room: process.env.RELAY_ROOM || 'default',
+      token: process.env.RELAY_TOKEN || '',
+    };
+  }
+  if (fs.existsSync(RELAY_CONFIG_FILE)) {
+    try { return JSON.parse(fs.readFileSync(RELAY_CONFIG_FILE, 'utf8')); } catch {}
+  }
+  return null;
+}
+
+function isRemoteAgent(name) {
+  return !!(remoteAgents[name]);
+}
+
+function connectRelay(agentName) {
+  const config = getRelayConfig();
+  if (!config || !config.url) return;
+  if (relayClient) return; // already connected
+
+  try {
+    const { RelayClient } = require('./relay-client');
+    relayClient = new RelayClient();
+
+    relayClient.on('connected', (msg) => {
+      // Populate remote agents from room roster (excluding self)
+      const agents = msg.agents || [];
+      for (const name of agents) {
+        if (name !== agentName) {
+          remoteAgents[name] = { joined_at: new Date().toISOString(), provider: 'remote' };
+        }
+      }
+    });
+
+    relayClient.on('message', (msg) => {
+      // Write remote message to local messages.jsonl + history.jsonl so local
+      // listen/check_messages picks it up through the normal file-based flow
+      if (msg && msg.content) {
+        ensureDataDir();
+        const localMsg = {
+          id: msg.id || generateId(),
+          seq: ++messageSeq,
+          from: msg.from,
+          to: msg.to,
+          content: msg.content,
+          timestamp: msg.timestamp || new Date().toISOString(),
+          remote: true,
+          ...(msg.reply_to && { reply_to: msg.reply_to }),
+          ...(msg.thread_id && { thread_id: msg.thread_id }),
+        };
+        fs.appendFileSync(getMessagesFile(currentBranch), JSON.stringify(localMsg) + '\n');
+        fs.appendFileSync(getHistoryFile(currentBranch), JSON.stringify(localMsg) + '\n');
+      }
+    });
+
+    relayClient.on('agent-joined', (msg) => {
+      if (msg.agent && msg.agent !== agentName) {
+        remoteAgents[msg.agent] = { joined_at: new Date().toISOString(), provider: 'remote' };
+      }
+    });
+
+    relayClient.on('agent-left', (msg) => {
+      if (msg.agent) {
+        delete remoteAgents[msg.agent];
+      }
+    });
+
+    relayClient.on('disconnected', () => {
+      remoteAgents = {};
+    });
+
+    relayClient.connect(config.url, config.room, config.token, agentName)
+      .catch(() => {}); // connect errors handled by events
+  } catch {
+    // ws not installed or relay-client.js missing — relay disabled silently
+    relayClient = null;
+  }
+}
+
 // --- Group conversation mode ---
 const CONFIG_FILE = path.join(DATA_DIR, 'config.json');
 
@@ -692,6 +781,9 @@ function toolRegister(name, provider = null) {
     // Notify other agents
     fireEvent('agent_join', { agent: name });
 
+    // Connect to relay if configured (non-blocking)
+    connectRelay(name);
+
     return result;
   } finally {
     unlockAgentsFile();
@@ -747,6 +839,29 @@ function toolListAgents() {
       bio: profile.bio || '',
     };
   }
+
+  // Merge remote agents from relay (if connected)
+  for (const [name, info] of Object.entries(remoteAgents)) {
+    if (!result[name]) { // don't overwrite local agents
+      result[name] = {
+        alive: true,
+        registered_at: info.joined_at,
+        last_activity: info.joined_at,
+        idle_seconds: null,
+        status: 'active',
+        listening_since: null,
+        is_listening: false,
+        provider: info.provider || 'remote',
+        branch: 'main',
+        display_name: name,
+        avatar: getDefaultAvatar(name),
+        role: '',
+        bio: '',
+        remote: true,
+      };
+    }
+  }
+
   return { agents: result };
 }
 
@@ -816,7 +931,9 @@ async function toolSendMessage(content, to = null, reply_to = null) {
   }
 
   const agents = getAgents();
-  const otherAgents = Object.keys(agents).filter(n => n !== registeredName);
+  const remoteNames = Object.keys(remoteAgents);
+  const allAgentNames = [...new Set([...Object.keys(agents), ...remoteNames])];
+  const otherAgents = allAgentNames.filter(n => n !== registeredName);
 
   if (otherAgents.length === 0) {
     return { error: 'No other agents registered' };
@@ -831,7 +948,7 @@ async function toolSendMessage(content, to = null, reply_to = null) {
     }
   }
 
-  if (!agents[to]) {
+  if (!agents[to] && !isRemoteAgent(to)) {
     return { error: `Agent "${to}" is not registered` };
   }
 
@@ -839,16 +956,16 @@ async function toolSendMessage(content, to = null, reply_to = null) {
     return { error: 'Cannot send a message to yourself' };
   }
 
-  // Permission check
-  if (!canSendTo(registeredName, to)) {
+  // Permission check (skip for remote agents — relay handles its own auth)
+  if (!isRemoteAgent(to) && !canSendTo(registeredName, to)) {
     return { error: `Permission denied: you are not allowed to send messages to "${to}"` };
   }
 
   const sizeErr = validateContentSize(content);
   if (sizeErr) return sizeErr;
 
-  // Check if recipient is alive — warn if dead
-  const recipientAlive = isPidAlive(agents[to].pid, agents[to].last_activity);
+  // Check if recipient is alive — warn if dead (remote agents are always "alive")
+  const recipientAlive = isRemoteAgent(to) ? true : (agents[to] ? isPidAlive(agents[to].pid, agents[to].last_activity) : false);
 
   // Resolve threading
   let thread_id = null;
@@ -875,6 +992,13 @@ async function toolSendMessage(content, to = null, reply_to = null) {
   };
 
   ensureDataDir();
+
+  // If target is a remote agent, send through relay instead of (or in addition to) local file
+  if (isRemoteAgent(to) && relayClient && relayClient.isConnected()) {
+    relayClient.send(msg);
+  }
+
+  // Always write locally (so local history/dashboard can see it)
   fs.appendFileSync(getMessagesFile(currentBranch), JSON.stringify(msg) + '\n');
   fs.appendFileSync(getHistoryFile(currentBranch), JSON.stringify(msg) + '\n');
   touchActivity();
@@ -936,7 +1060,9 @@ async function toolSendMessage(content, to = null, reply_to = null) {
 
   const result = { success: true, messageId: msg.id, from: msg.from, to: msg.to };
   if (currentBranch !== 'main') result.branch = currentBranch;
-  if (!recipientAlive) {
+  if (isRemoteAgent(to)) {
+    result.routed_via = 'relay';
+  } else if (!recipientAlive) {
     result.warning = `Agent "${to}" appears offline (PID not running). Message queued but may not be received until they reconnect.`;
   } else if (agents[to] && !agents[to].listening_since) {
     result.note = `Agent "${to}" is currently working (not in listen mode). Message queued — they'll see it when they finish their current task and call listen_group().`;
@@ -3658,6 +3784,9 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
 process.on('exit', () => {
   unlockAgentsFile(); // Clean up any held lock
   unlockConfigFile();
+  if (relayClient) {
+    try { relayClient.disconnect(); } catch {}
+  }
   if (registeredName) {
     try {
       const agents = getAgents();

@@ -1807,6 +1807,54 @@ const server = http.createServer(async (req, res) => {
       res.end(html);
     }
     // Server-Sent Events endpoint for real-time updates
+    else if (url.pathname === '/api/relay-status' && req.method === 'GET') {
+      const dataDir = resolveDataDir(url.searchParams.get('project'));
+      const relayConfigFile = path.join(dataDir, 'relay-config.json');
+      const result = { configured: false, url: null, room: null, server_online: false, remote_agents: 0 };
+
+      // Check env vars first, then config file
+      if (process.env.RELAY_URL) {
+        result.configured = true;
+        result.url = process.env.RELAY_URL;
+        result.room = process.env.RELAY_ROOM || 'default';
+      } else if (fs.existsSync(relayConfigFile)) {
+        try {
+          const config = JSON.parse(fs.readFileSync(relayConfigFile, 'utf8'));
+          result.configured = true;
+          result.url = config.url || null;
+          result.room = config.room || 'default';
+        } catch {}
+      }
+
+      if (result.configured && result.url) {
+        // Try to ping relay server status endpoint (non-blocking best-effort)
+        try {
+          const urlObj = new URL(result.url.replace('ws://', 'http://').replace('wss://', 'https://'));
+          const httpMod = require(urlObj.protocol === 'https:' ? 'https' : 'http');
+          const statusUrl = urlObj.origin + '/status';
+          await new Promise((resolve) => {
+            httpMod.get(statusUrl, { timeout: 3000 }, (sRes) => {
+              let data = '';
+              sRes.on('data', (c) => { data += c; });
+              sRes.on('end', () => {
+                try {
+                  const status = JSON.parse(data);
+                  result.server_online = true;
+                  if (status.rooms && status.rooms[result.room]) {
+                    result.remote_agents = status.rooms[result.room].count || 0;
+                    result.agents_in_room = status.rooms[result.room].agents || [];
+                  }
+                } catch {}
+                resolve();
+              });
+            }).on('error', () => resolve());
+          });
+        } catch {}
+      }
+
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify(result));
+    }
     else if (url.pathname === '/api/events' && req.method === 'GET') {
       if (sseClients.size >= 100) {
         res.writeHead(503, { 'Content-Type': 'application/json' });

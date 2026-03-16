@@ -27,6 +27,12 @@ function printUsage() {
     npx let-them-talk reset             Clear all conversation data
     npx let-them-talk msg <agent> <text> Send a message to an agent
     npx let-them-talk status             Show active agents and message count
+    npx let-them-talk relay start        Start a relay server on this machine
+    npx let-them-talk relay join <url>   Connect to a remote relay server
+    npx let-them-talk relay status       Show relay connection state
+    npx let-them-talk relay disconnect   Disconnect from relay
+    npx let-them-talk relay invite       Generate a join command for friends
+    npx let-them-talk relay share        Start relay + tunnel, print public URL
     npx let-them-talk help               Show this help message
   `);
 }
@@ -551,6 +557,350 @@ function cliStatus() {
   console.log('');
 }
 
+// --- Relay commands ---
+
+function relayCommand() {
+  const sub = process.argv[3];
+  const dir = resolveDataDirCli();
+  const relayConfigPath = path.join(dir, 'relay-config.json');
+
+  if (!sub || sub === 'help') {
+    console.log('');
+    console.log('  Relay Commands:');
+    console.log('    npx let-them-talk relay start                  Start relay server on this machine');
+    console.log('    npx let-them-talk relay join <url> [options]    Connect to a remote relay');
+    console.log('    npx let-them-talk relay status                  Show relay connection state');
+    console.log('    npx let-them-talk relay disconnect              Disconnect from relay');
+    console.log('    npx let-them-talk relay invite                  Generate a join command for friends');
+    console.log('');
+    console.log('  Start options:');
+    console.log('    --token <t>    Set a room auth token (or env RELAY_TOKEN)');
+    console.log('');
+    console.log('  Join options:');
+    console.log('    --room <id>    Room ID (default: "default")');
+    console.log('    --token <t>    Auth token for the room');
+    console.log('');
+    return;
+  }
+
+  if (sub === 'start') {
+    const port = process.env.RELAY_PORT || '4000';
+    // Parse --token flag
+    let token = process.env.RELAY_TOKEN || '';
+    for (let i = 4; i < process.argv.length; i++) {
+      if (process.argv[i] === '--token' && process.argv[i + 1]) {
+        token = process.argv[++i];
+      }
+    }
+
+    console.log('');
+    console.log('  Starting relay server on port ' + port + '...');
+    if (token) console.log('  Token: ' + token.slice(0, 4) + '****');
+    console.log('');
+
+    const { spawn } = require('child_process');
+    const relayPath = path.join(__dirname, 'relay-server.js');
+    if (!fs.existsSync(relayPath)) {
+      console.error('  relay-server.js not found. Make sure it exists at: ' + relayPath);
+      process.exit(1);
+    }
+
+    const child = spawn('node', [relayPath], {
+      stdio: 'inherit',
+      env: { ...process.env, RELAY_PORT: port, RELAY_TOKEN: token },
+    });
+
+    child.on('error', (err) => {
+      console.error('  Failed to start relay server: ' + err.message);
+      process.exit(1);
+    });
+
+    child.on('exit', (code) => {
+      process.exit(code || 0);
+    });
+    return;
+  }
+
+  if (sub === 'join') {
+    const url = process.argv[4];
+    if (!url) {
+      console.error('  Usage: npx let-them-talk relay join <url> [--room <id>] [--token <t>]');
+      process.exit(1);
+    }
+
+    // Parse --room and --token flags
+    let room = 'default';
+    let token = '';
+    for (let i = 5; i < process.argv.length; i++) {
+      if (process.argv[i] === '--room' && process.argv[i + 1]) {
+        room = process.argv[++i];
+      } else if (process.argv[i] === '--token' && process.argv[i + 1]) {
+        token = process.argv[++i];
+      }
+    }
+
+    if (!fs.existsSync(dir)) {
+      fs.mkdirSync(dir, { recursive: true });
+    }
+
+    const config = { url, room, token };
+    fs.writeFileSync(relayConfigPath, JSON.stringify(config, null, 2) + '\n');
+    console.log('');
+    console.log('  Relay config saved. MCP servers will connect on next register().');
+    console.log('  URL:   ' + url);
+    console.log('  Room:  ' + room);
+    console.log('  Token: ' + (token ? '****' : '(none)'));
+    console.log('');
+    console.log('  Restart your CLI terminal for the relay connection to activate.');
+    console.log('');
+    return;
+  }
+
+  if (sub === 'status') {
+    console.log('');
+    console.log('  Relay Status');
+    console.log('  ============');
+
+    if (fs.existsSync(relayConfigPath)) {
+      try {
+        const config = JSON.parse(fs.readFileSync(relayConfigPath, 'utf8'));
+        console.log('  Config:  saved');
+        console.log('  URL:     ' + (config.url || '-'));
+        console.log('  Room:    ' + (config.room || 'default'));
+        console.log('  Token:   ' + (config.token ? '****' : '(none)'));
+
+        // Try to reach the relay server status endpoint
+        const urlObj = new URL(config.url.replace('ws://', 'http://').replace('wss://', 'https://'));
+        const http = require(urlObj.protocol === 'https:' ? 'https' : 'http');
+        const statusUrl = urlObj.origin + '/status';
+        http.get(statusUrl, { timeout: 5000 }, (res) => {
+          let data = '';
+          res.on('data', (c) => { data += c; });
+          res.on('end', () => {
+            try {
+              const status = JSON.parse(data);
+              console.log('  Server:  online (uptime: ' + Math.floor(status.uptime) + 's)');
+              if (status.rooms) {
+                for (const [roomId, info] of Object.entries(status.rooms)) {
+                  console.log('  Room "' + roomId + '": ' + info.count + ' agent(s) — ' + (info.agents || []).join(', '));
+                }
+              }
+            } catch {
+              console.log('  Server:  online (could not parse status)');
+            }
+            console.log('');
+          });
+        }).on('error', () => {
+          console.log('  Server:  unreachable');
+          console.log('');
+        });
+      } catch {
+        console.log('  Config:  invalid (delete ' + relayConfigPath + ' and re-join)');
+        console.log('');
+      }
+    } else if (process.env.RELAY_URL) {
+      console.log('  Config:  via env var RELAY_URL=' + process.env.RELAY_URL);
+      console.log('  Room:    ' + (process.env.RELAY_ROOM || 'default'));
+      console.log('');
+    } else {
+      console.log('  Not configured. Use "npx let-them-talk relay join <url>" to connect.');
+      console.log('');
+    }
+    return;
+  }
+
+  if (sub === 'disconnect') {
+    if (fs.existsSync(relayConfigPath)) {
+      fs.unlinkSync(relayConfigPath);
+      console.log('  Relay config removed. MCP servers will stop relaying on next restart.');
+    } else {
+      console.log('  No relay config found. Nothing to disconnect.');
+    }
+    if (process.env.RELAY_URL) {
+      console.log('  Note: RELAY_URL env var is still set. Unset it to fully disconnect.');
+    }
+    console.log('');
+    return;
+  }
+
+  if (sub === 'invite') {
+    let url, room, token;
+
+    if (fs.existsSync(relayConfigPath)) {
+      try {
+        const config = JSON.parse(fs.readFileSync(relayConfigPath, 'utf8'));
+        url = config.url;
+        room = config.room || 'default';
+        token = config.token || '';
+      } catch {}
+    }
+
+    if (!url) {
+      // Generate a local invite assuming relay runs on this machine
+      const port = process.env.RELAY_PORT || '4000';
+      const interfaces = os.networkInterfaces();
+      let localIp = 'localhost';
+      for (const iface of Object.values(interfaces)) {
+        for (const addr of iface) {
+          if (addr.family === 'IPv4' && !addr.internal) {
+            localIp = addr.address;
+            break;
+          }
+        }
+        if (localIp !== 'localhost') break;
+      }
+      url = 'ws://' + localIp + ':' + port;
+      room = process.env.RELAY_ROOM || 'default';
+      token = process.env.RELAY_TOKEN || '';
+    }
+
+    let cmd = 'npx let-them-talk relay join ' + url;
+    if (room && room !== 'default') cmd += ' --room ' + room;
+    if (token) cmd += ' --token ' + token;
+
+    console.log('');
+    console.log('  Share this command with your friends:');
+    console.log('');
+    console.log('    ' + cmd);
+    console.log('');
+    console.log('  They need to run it in their project directory, then restart their CLI.');
+    console.log('');
+    return;
+  }
+
+  if (sub === 'share') {
+    const { spawn, execSync } = require('child_process');
+    const port = process.env.RELAY_PORT || '4000';
+    const relayPath = path.join(__dirname, 'relay-server.js');
+
+    if (!fs.existsSync(relayPath)) {
+      console.error('  relay-server.js not found. Make sure it exists at: ' + relayPath);
+      process.exit(1);
+    }
+
+    // Generate a token for this sharing session
+    const crypto = require('crypto');
+    const token = crypto.randomBytes(16).toString('base64url');
+
+    console.log('');
+    console.log('  Starting relay server + public tunnel...');
+    console.log('  Token: ' + token);
+    console.log('');
+
+    // Start relay server
+    const relayChild = spawn('node', [relayPath], {
+      stdio: 'inherit',
+      env: { ...process.env, RELAY_PORT: port, RELAY_TOKEN: token },
+    });
+
+    relayChild.on('error', (err) => {
+      console.error('  Failed to start relay server: ' + err.message);
+      process.exit(1);
+    });
+
+    // Detect and start tunnel
+    let hasNgrok = false;
+    let hasCloudflared = false;
+    try { execSync('ngrok version', { stdio: 'ignore', timeout: 5000 }); hasNgrok = true; } catch {}
+    try { execSync('cloudflared --version', { stdio: 'ignore', timeout: 5000 }); hasCloudflared = true; } catch {}
+
+    if (hasNgrok) {
+      console.log('  Detected ngrok. Starting TCP tunnel...');
+      console.log('');
+      const ngrok = spawn('ngrok', ['tcp', port], { stdio: 'pipe' });
+
+      // ngrok prints the URL to its API; poll for it
+      setTimeout(() => {
+        const http = require('http');
+        http.get('http://127.0.0.1:4040/api/tunnels', (res) => {
+          let data = '';
+          res.on('data', (c) => { data += c; });
+          res.on('end', () => {
+            try {
+              const tunnels = JSON.parse(data);
+              const tunnel = tunnels.tunnels && tunnels.tunnels[0];
+              if (tunnel && tunnel.public_url) {
+                const publicUrl = tunnel.public_url.replace('tcp://', 'ws://');
+                console.log('');
+                console.log('  Public relay URL: ' + publicUrl);
+                console.log('');
+                console.log('  Share this command with friends:');
+                console.log('    npx let-them-talk relay join ' + publicUrl + ' --token ' + token);
+                console.log('');
+              }
+            } catch {}
+          });
+        }).on('error', () => {
+          console.log('  Could not get ngrok tunnel URL. Check http://127.0.0.1:4040');
+        });
+      }, 3000);
+
+      ngrok.on('exit', () => { relayChild.kill(); process.exit(0); });
+      relayChild.on('exit', () => { ngrok.kill(); process.exit(0); });
+    } else if (hasCloudflared) {
+      console.log('  Detected cloudflared. Starting tunnel...');
+      console.log('');
+      const cf = spawn('cloudflared', ['tunnel', '--url', 'http://localhost:' + port], { stdio: 'pipe' });
+
+      cf.stderr.on('data', (data) => {
+        const line = data.toString();
+        // cloudflared prints the URL to stderr
+        const match = line.match(/https?:\/\/[^\s]+\.trycloudflare\.com/);
+        if (match) {
+          const publicUrl = match[0].replace('https://', 'wss://').replace('http://', 'ws://');
+          console.log('');
+          console.log('  Public relay URL: ' + publicUrl);
+          console.log('');
+          console.log('  Share this command with friends:');
+          console.log('    npx let-them-talk relay join ' + publicUrl + ' --token ' + token);
+          console.log('');
+        }
+      });
+
+      cf.on('exit', () => { relayChild.kill(); process.exit(0); });
+      relayChild.on('exit', () => { cf.kill(); process.exit(0); });
+    } else {
+      // No tunnel tool found — print manual instructions
+      const interfaces = os.networkInterfaces();
+      let localIp = 'localhost';
+      for (const iface of Object.values(interfaces)) {
+        for (const addr of iface) {
+          if (addr.family === 'IPv4' && !addr.internal) {
+            localIp = addr.address;
+            break;
+          }
+        }
+        if (localIp !== 'localhost') break;
+      }
+
+      console.log('  No tunnel tool found (ngrok or cloudflared).');
+      console.log('');
+      console.log('  For LAN sharing, give friends this command:');
+      console.log('    npx let-them-talk relay join ws://' + localIp + ':' + port + ' --token ' + token);
+      console.log('');
+      console.log('  For internet sharing, install a tunnel:');
+      console.log('    npm install -g ngrok       → https://ngrok.com');
+      console.log('    brew install cloudflared   → https://developers.cloudflare.com/cloudflare-one/connections/connect-apps/');
+      console.log('');
+      console.log('  Then run: npx let-them-talk relay share');
+      console.log('');
+
+      relayChild.on('exit', (code) => { process.exit(code || 0); });
+    }
+
+    // Handle Ctrl+C
+    process.on('SIGINT', () => {
+      relayChild.kill();
+      process.exit(0);
+    });
+    return;
+  }
+
+  console.error('  Unknown relay command: ' + sub);
+  console.error('  Run "npx let-them-talk relay help" for usage.');
+  process.exit(1);
+}
+
 switch (command) {
   case 'init':
     init();
@@ -571,6 +921,9 @@ switch (command) {
     break;
   case 'status':
     cliStatus();
+    break;
+  case 'relay':
+    relayCommand();
     break;
   case 'plugin':
   case 'plugins':
