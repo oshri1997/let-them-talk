@@ -4007,8 +4007,10 @@ function lttFetch(url, opts) {
     var sep = url.indexOf('?') >= 0 ? '&' : '?';
     url = url + sep + 'token=' + encodeURIComponent(_lttToken);
   }
+  if (!opts.headers) opts.headers = {};
+  // ngrok free tier intercepts requests without this header and returns its interstitial page
+  opts.headers['ngrok-skip-browser-warning'] = '1';
   if (opts.method && opts.method !== 'GET') {
-    if (!opts.headers) opts.headers = {};
     opts.headers['X-LTT-Request'] = '1';
   }
   return fetch(url, opts);

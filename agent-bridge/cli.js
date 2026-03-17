@@ -24,6 +24,7 @@ function printUsage() {
     npx let-them-talk templates         List available agent templates
     npx let-them-talk dashboard         Launch the web dashboard (http://localhost:3000)
     npx let-them-talk dashboard --lan   Launch dashboard accessible on LAN (phone/tablet)
+    npx let-them-talk dashboard --tunnel  Launch dashboard + ngrok tunnel (access from anywhere)
     npx let-them-talk reset             Clear all conversation data
     npx let-them-talk msg <agent> <text> Send a message to an agent
     npx let-them-talk status             Show active agents and message count
@@ -463,6 +464,10 @@ function showTemplate(templateName) {
 function dashboard() {
   if (process.argv.includes('--lan')) {
     process.env.AGENT_BRIDGE_LAN = 'true';
+  }
+  if (process.argv.includes('--tunnel')) {
+    process.env.AGENT_BRIDGE_LAN = 'true'; // tunnel implies LAN mode for 0.0.0.0 binding
+    process.env.AGENT_BRIDGE_TUNNEL = 'true';
   }
   require('./dashboard.js');
 }

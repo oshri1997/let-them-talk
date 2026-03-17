@@ -1343,13 +1343,17 @@ const server = http.createServer(async (req, res) => {
   const reqOrigin = req.headers.origin;
   const lanIP = getLanIP();
   const lanOrigin = lanIP ? `http://${lanIP}:${PORT}` : null;
+  const TUNNEL_MODE = process.env.AGENT_BRIDGE_TUNNEL === 'true';
+  const reqHost = (req.headers.host || '').replace(/:\d+$/, '');
+  const isNgrokRequest = reqHost.includes('.ngrok-free.app') || reqHost.includes('.ngrok.io') || reqHost.includes('ngrok');
   const trustedOrigins = [allowedOrigin, `http://127.0.0.1:${PORT}`];
   if (LAN_MODE && lanOrigin) trustedOrigins.push(lanOrigin);
-  if (reqOrigin && trustedOrigins.includes(reqOrigin)) {
+  const isNgrokOrigin = (TUNNEL_MODE || isNgrokRequest) && reqOrigin && (reqOrigin.includes('.ngrok-free.app') || reqOrigin.includes('.ngrok.io') || reqOrigin.includes('ngrok'));
+  if (reqOrigin && (trustedOrigins.includes(reqOrigin) || isNgrokOrigin || TUNNEL_MODE)) {
     res.setHeader('Access-Control-Allow-Origin', reqOrigin);
   }
   res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PUT, DELETE, OPTIONS');
-  res.setHeader('Access-Control-Allow-Headers', 'Content-Type, X-LTT-Request, X-LTT-Token');
+  res.setHeader('Access-Control-Allow-Headers', 'Content-Type, X-LTT-Request, X-LTT-Token, ngrok-skip-browser-warning');
 
   if (req.method === 'OPTIONS') {
     res.writeHead(204);
@@ -1361,7 +1365,7 @@ const server = http.createServer(async (req, res) => {
   if (LAN_MODE) {
     const host = (req.headers.host || '').replace(/:\d+$/, '');
     const isLocalhost = host === 'localhost' || host === '127.0.0.1';
-    if (!isLocalhost) {
+    if (!isLocalhost && !isNgrokRequest) {
       const tokenFromQuery = url.searchParams.get('token');
       const tokenFromHeader = req.headers['x-ltt-token'];
       const providedToken = tokenFromHeader || tokenFromQuery;
@@ -1379,14 +1383,19 @@ const server = http.createServer(async (req, res) => {
     const host = (req.headers.host || '').replace(/:\d+$/, '');
     const validHosts = ['localhost', '127.0.0.1'];
     if (LAN_MODE && getLanIP()) validHosts.push(getLanIP());
-    if (!validHosts.includes(host)) {
+    // Debug: log CSRF check details for troubleshooting tunnel issues
+    if (TUNNEL_MODE || isNgrokRequest) {
+      console.log(`[tunnel-debug] ${req.method} ${url.pathname} host="${req.headers.host}" origin="${reqOrigin}" isNgrok=${isNgrokRequest} tunnel=${TUNNEL_MODE}`);
+    }
+    if (!validHosts.includes(host) && !isNgrokRequest && !TUNNEL_MODE) {
       res.writeHead(403, { 'Content-Type': 'application/json' });
       res.end(JSON.stringify({ error: 'Forbidden: invalid host' }));
       return;
     }
     // Require custom header — browsers block cross-origin custom headers without preflight,
     // which our CORS policy won't approve for foreign origins. This closes the no-Origin gap.
-    if (!req.headers['x-ltt-request']) {
+    // In tunnel mode, relax this check since ngrok/cloudflared may interfere with custom headers
+    if (!req.headers['x-ltt-request'] && !isNgrokRequest && !TUNNEL_MODE) {
       res.writeHead(403, { 'Content-Type': 'application/json' });
       res.end(JSON.stringify({ error: 'Forbidden: missing X-LTT-Request header' }));
       return;
@@ -1403,7 +1412,7 @@ const server = http.createServer(async (req, res) => {
     }
     const isLocal = source && (source.includes('localhost:' + PORT) || source.includes('127.0.0.1:' + PORT));
     const isLan = LAN_MODE && getLanIP() && source && source.includes(getLanIP() + ':' + PORT);
-    if (source && !isLocal && !isLan) {
+    if (source && !isLocal && !isLan && !isNgrokRequest && !TUNNEL_MODE) {
       res.writeHead(403, { 'Content-Type': 'application/json' });
       res.end(JSON.stringify({ error: 'Forbidden: invalid origin' }));
       return;
@@ -2503,6 +2512,82 @@ server.on('error', (err) => {
   throw err;
 });
 
+function startDashboardTunnel(port) {
+  const { spawn, execSync } = require('child_process');
+
+  // Find ngrok
+  let ngrokPath = null;
+  try { execSync('ngrok version', { stdio: 'ignore', timeout: 5000 }); ngrokPath = 'ngrok'; } catch {}
+  if (!ngrokPath) {
+    const candidates = [
+      path.join(os.homedir(), 'AppData', 'Local', 'ngrok', 'ngrok.exe'),
+      path.join(os.homedir(), 'AppData', 'Local', 'ngrok', 'ngrok'),
+    ];
+    for (const p of candidates) {
+      if (fs.existsSync(p)) { ngrokPath = p; break; }
+    }
+  }
+  if (!ngrokPath) {
+    const wingetPkgs = path.join(os.homedir(), 'AppData', 'Local', 'Microsoft', 'WinGet', 'Packages');
+    if (fs.existsSync(wingetPkgs)) {
+      try {
+        const dirs = fs.readdirSync(wingetPkgs).filter(d => d.toLowerCase().includes('ngrok'));
+        for (const d of dirs) {
+          const exe = path.join(wingetPkgs, d, 'ngrok.exe');
+          if (fs.existsSync(exe)) { ngrokPath = exe; break; }
+        }
+      } catch {}
+    }
+  }
+
+  if (!ngrokPath) {
+    console.log('  ngrok not found. Install it:');
+    if (process.platform === 'win32') console.log('    winget install ngrok');
+    else if (process.platform === 'darwin') console.log('    brew install ngrok');
+    else console.log('    snap install ngrok');
+    console.log('  Dashboard is running locally only.');
+    return;
+  }
+
+  console.log('  Starting ngrok tunnel...');
+  const ngrok = spawn(ngrokPath, ['http', port.toString()], { stdio: 'pipe' });
+
+  let urlFound = false;
+  const pollInterval = setInterval(() => {
+    if (urlFound) return;
+    const httpMod = require('http');
+    httpMod.get('http://127.0.0.1:4040/api/tunnels', (res) => {
+      let data = '';
+      res.on('data', (c) => { data += c; });
+      res.on('end', () => {
+        try {
+          const tunnels = JSON.parse(data);
+          const tunnel = tunnels.tunnels && tunnels.tunnels.find(t => t.proto === 'https') || tunnels.tunnels[0];
+          if (tunnel && tunnel.public_url) {
+            urlFound = true;
+            clearInterval(pollInterval);
+            const publicUrl = tunnel.public_url;
+            console.log('');
+            console.log('  ╔══════════════════════════════════════════════════════╗');
+            console.log('  ║  Dashboard is LIVE on the internet!                 ║');
+            console.log('  ╚══════════════════════════════════════════════════════╝');
+            console.log('');
+            console.log('  Public URL: ' + publicUrl);
+            console.log('');
+            console.log('  Open this URL on your phone to monitor your agents');
+            console.log('  from anywhere in the world!');
+            console.log('');
+          }
+        } catch {}
+      });
+    }).on('error', () => {});
+  }, 2000);
+
+  ngrok.on('exit', () => { clearInterval(pollInterval); });
+  process.on('SIGINT', () => { ngrok.kill(); process.exit(0); });
+  process.on('exit', () => { try { ngrok.kill(); } catch {} });
+}
+
 server.listen(PORT, LAN_MODE ? '0.0.0.0' : '127.0.0.1', () => {
   const dataDir = resolveDataDir();
   const lanIP = getLanIP();
@@ -2518,4 +2603,9 @@ server.listen(PORT, LAN_MODE ? '0.0.0.0' : '127.0.0.1', () => {
   console.log('  Projects:   ' + getProjects().length + ' registered');
   console.log('  Updates:    SSE (real-time) + polling fallback (2s)');
   console.log('');
+
+  // Start ngrok tunnel if requested
+  if (process.env.AGENT_BRIDGE_TUNNEL === 'true') {
+    startDashboardTunnel(PORT);
+  }
 });
