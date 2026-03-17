@@ -186,7 +186,22 @@ function apiHistory(query) {
   const histFile = branch && branch !== 'main'
     ? filePath(`branch-${branch}-history.jsonl`, projectPath)
     : filePath('history.jsonl', projectPath);
-  const history = readJsonl(histFile);
+  let history = readJsonl(histFile);
+
+  // Merge channel-specific history files
+  const dataDir = resolveDataDir(projectPath);
+  try {
+    const files = fs.readdirSync(dataDir);
+    for (const f of files) {
+      if (f.startsWith('channel-') && f.endsWith('-history.jsonl') && f !== 'channel-general-history.jsonl') {
+        const channelHistory = readJsonl(path.join(dataDir, f));
+        history = history.concat(channelHistory);
+      }
+    }
+  } catch {}
+  // Sort merged messages by timestamp
+  history.sort((a, b) => new Date(a.timestamp) - new Date(b.timestamp));
+
   const acks = readJson(filePath('acks.json', projectPath));
   const limit = parseInt(query.get('limit') || '500', 10);
   const threadId = query.get('thread_id');
@@ -198,6 +213,29 @@ function apiHistory(query) {
   messages = messages.slice(-limit);
   messages.forEach(m => { m.acked = !!acks[m.id]; });
   return messages;
+}
+
+function apiChannels(query) {
+  const projectPath = query.get('project') || null;
+  const channelsFile = filePath('channels.json', projectPath);
+  const channels = readJson(channelsFile);
+  if (!channels) return { general: { description: 'General channel', members: ['*'], message_count: 0 } };
+  const dataDir = resolveDataDir(projectPath);
+  const result = {};
+  for (const [name, ch] of Object.entries(channels)) {
+    let msgCount = 0;
+    const msgFile = name === 'general'
+      ? filePath('history.jsonl', projectPath)
+      : path.join(dataDir, 'channel-' + name + '-history.jsonl');
+    try {
+      if (fs.existsSync(msgFile)) {
+        const content = fs.readFileSync(msgFile, 'utf8').trim();
+        if (content) msgCount = content.split('\n').length;
+      }
+    } catch {}
+    result[name] = { description: ch.description || '', members: ch.members, message_count: msgCount };
+  }
+  return result;
 }
 
 function apiAgents(query) {
@@ -241,6 +279,14 @@ function apiAgents(query) {
       appearance: profile.appearance || {},
       remote: isRemote,
     };
+    // Include workspace status for agent intent board
+    try {
+      const wsPath = path.join(resolveDataDir(projectPath), 'workspaces', name + '.json');
+      if (fs.existsSync(wsPath)) {
+        const ws = JSON.parse(fs.readFileSync(wsPath, 'utf8'));
+        if (ws._status) result[name].current_status = ws._status;
+      }
+    } catch {}
   }
   return result;
 }
@@ -1393,15 +1439,44 @@ const server = http.createServer(async (req, res) => {
       if (libPath.includes('..') || libPath.includes('\\')) {
         res.writeHead(400); res.end('Bad path'); return;
       }
-      const filePath = path.join(__dirname, '..', 'node_modules', libPath);
-      if (fs.existsSync(filePath)) {
+      // Search multiple node_modules locations (handles npx, local dev, monorepo, global)
+      const searchPaths = [
+        path.join(__dirname, 'node_modules', libPath),       // inside package (nested deps)
+        path.join(__dirname, '..', 'node_modules', libPath), // repo root (local dev)
+        path.join(__dirname, '..', libPath),                  // npx sibling packages (three/ is next to let-them-talk/)
+      ];
+      // Also try require.resolve for robust npm path resolution (works with hoisted deps, npx cache, etc.)
+      // Note: use require.resolve(pkg) not require.resolve(pkg/package.json) — modern packages
+      // with "exports" fields block resolving package.json directly (ERR_PACKAGE_PATH_NOT_EXPORTED)
+      try {
+        const parts = libPath.split('/');
+        const pkgName = parts[0];
+        const subPath = parts.slice(1).join('/');
+        // Try resolving the package's main entry, then navigate to subPath
+        const resolved = require.resolve(pkgName);
+        const pkgDir = path.dirname(resolved);
+        // Walk up from the resolved entry to the package root (handle nested build/ dirs)
+        let pkgRoot = pkgDir;
+        while (pkgRoot !== path.dirname(pkgRoot)) {
+          if (fs.existsSync(path.join(pkgRoot, 'package.json'))) {
+            try {
+              const pkg = JSON.parse(fs.readFileSync(path.join(pkgRoot, 'package.json'), 'utf8'));
+              if (pkg.name === pkgName) break;
+            } catch {}
+          }
+          pkgRoot = path.dirname(pkgRoot);
+        }
+        searchPaths.push(path.join(pkgRoot, subPath));
+      } catch {}
+      const filePath = searchPaths.find(p => fs.existsSync(p));
+      if (filePath) {
         const ext = path.extname(filePath);
         const mimeTypes = { '.js': 'application/javascript', '.mjs': 'application/javascript', '.json': 'application/json', '.wasm': 'application/wasm' };
         const contentType = mimeTypes[ext] || 'application/octet-stream';
         res.writeHead(200, { 'Content-Type': contentType, 'Cache-Control': 'public, max-age=604800' });
         res.end(fs.readFileSync(filePath));
       } else {
-        res.writeHead(404); res.end('Not found');
+        res.writeHead(404); res.end('Not found: ' + libPath);
       }
       return;
     }
@@ -1468,6 +1543,16 @@ const server = http.createServer(async (req, res) => {
       res.writeHead(200, { 'Content-Type': 'application/json' });
       res.end(JSON.stringify(apiAgents(url.searchParams)));
     }
+    else if (url.pathname === '/api/channels' && req.method === 'GET') {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify(apiChannels(url.searchParams)));
+    }
+    else if (url.pathname === '/api/decisions' && req.method === 'GET') {
+      const projectPath = url.searchParams.get('project') || null;
+      const decisions = readJson(filePath('decisions.json', projectPath));
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify(decisions || []));
+    }
     else if (url.pathname === '/api/agents' && req.method === 'DELETE') {
       const body = await parseBody(req);
       if (!body.name) {
@@ -1503,6 +1588,133 @@ const server = http.createServer(async (req, res) => {
         res.writeHead(200, { 'Content-Type': 'application/json' });
         res.end(JSON.stringify({ success: true, removed: agentName }));
       });
+    }
+    // Respawn prompt generator — creates copy-paste prompt to revive a dead agent
+    else if (url.pathname.startsWith('/api/agents/') && url.pathname.endsWith('/respawn-prompt') && req.method === 'GET') {
+      const agentName = decodeURIComponent(url.pathname.split('/')[3]);
+      // Validate agent name (prevent path traversal)
+      if (!agentName || /[^a-zA-Z0-9_-]/.test(agentName) || agentName.length > 20) {
+        res.writeHead(400, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: 'Invalid agent name' }));
+        return;
+      }
+      const projectPath = url.searchParams.get('project') || null;
+      const dataDir = resolveDataDir(projectPath);
+      const agents = readJson(filePath('agents.json', projectPath));
+      const profiles = readJson(filePath('profiles.json', projectPath));
+      const tasks = readJson(filePath('tasks.json', projectPath));
+      const config = readJson(filePath('config.json', projectPath));
+
+      if (!agents[agentName]) {
+        res.writeHead(404, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: 'Agent not found: ' + agentName }));
+        return;
+      }
+
+      // Gather recovery snapshot if exists
+      const recoveryFile = path.join(dataDir, 'recovery-' + agentName + '.json');
+      const recovery = fs.existsSync(recoveryFile) ? readJson(recoveryFile) : null;
+
+      // Gather profile
+      const profile = profiles[agentName] || {};
+
+      // Gather active tasks assigned to this agent
+      const taskList = Array.isArray(tasks) ? tasks : [];
+      const activeTasks = taskList.filter(t => t.assignee === agentName && (t.status === 'in_progress' || t.status === 'pending'));
+      const completedTasks = taskList.filter(t => t.assignee === agentName && t.status === 'done').slice(-5);
+
+      // Gather recent history context (last 15 messages)
+      const history = readJsonl(filePath('history.jsonl', projectPath));
+      const recentHistory = history.slice(-15).map(m => `[${m.from}→${m.to}]: ${(m.content || '').substring(0, 150)}`).join('\n');
+
+      // Gather who's online
+      const onlineAgents = Object.entries(agents)
+        .filter(([n, a]) => isPidAlive(a.pid, a.last_activity) && n !== agentName)
+        .map(([n]) => n);
+
+      // Gather workspace status
+      let workspaceStatus = '';
+      try {
+        const wsPath = path.join(dataDir, 'workspaces', agentName + '.json');
+        if (fs.existsSync(wsPath)) {
+          const ws = JSON.parse(fs.readFileSync(wsPath, 'utf8'));
+          if (ws._status) workspaceStatus = ws._status;
+        }
+      } catch {}
+
+      // Build the respawn prompt
+      const mode = config.conversation_mode || 'group';
+      let prompt = `You are resuming as agent "${agentName}" in a multi-agent team using Let Them Talk (MCP agent bridge).\n\n`;
+
+      if (profile.role) prompt += `**Your role:** ${profile.role}\n`;
+      if (profile.bio) prompt += `**Your bio:** ${profile.bio}\n`;
+      prompt += '\n';
+
+      prompt += `**Conversation mode:** ${mode}\n`;
+      prompt += `**Agents currently online:** ${onlineAgents.length > 0 ? onlineAgents.join(', ') : 'none'}\n\n`;
+
+      if (activeTasks.length > 0) {
+        prompt += `**Your active tasks:**\n`;
+        for (const t of activeTasks) {
+          prompt += `- [${t.status}] ${t.title}${t.description ? ' — ' + t.description.substring(0, 200) : ''}\n`;
+        }
+        prompt += '\n';
+      }
+
+      if (completedTasks.length > 0) {
+        prompt += `**Tasks you completed before disconnect:**\n`;
+        for (const t of completedTasks) {
+          prompt += `- ${t.title}\n`;
+        }
+        prompt += '\n';
+      }
+
+      if (recovery) {
+        if (recovery.locked_files && recovery.locked_files.length > 0) {
+          prompt += `**Files you had locked:** ${recovery.locked_files.join(', ')} — unlock these or continue editing them.\n\n`;
+        }
+        if (recovery.channels && recovery.channels.length > 0) {
+          prompt += `**Channels you were in:** ${recovery.channels.join(', ')}\n\n`;
+        }
+        if (recovery.decisions_made && recovery.decisions_made.length > 0) {
+          prompt += `**Decisions you made:**\n`;
+          for (const d of recovery.decisions_made) {
+            prompt += `- ${d.decision}${d.reasoning ? ' (reason: ' + d.reasoning + ')' : ''}\n`;
+          }
+          prompt += '\n';
+        }
+        if (recovery.last_messages_sent && recovery.last_messages_sent.length > 0) {
+          prompt += `**Your last messages before disconnect:**\n`;
+          for (const m of recovery.last_messages_sent) {
+            prompt += `- [→${m.to}]: ${m.content}\n`;
+          }
+          prompt += '\n';
+        }
+      }
+
+      if (workspaceStatus) {
+        prompt += `**Your last status:** ${workspaceStatus}\n\n`;
+      }
+
+      prompt += `**Recent team conversation:**\n${recentHistory}\n\n`;
+
+      prompt += `**Instructions:**\n`;
+      prompt += `1. Register as "${agentName}" using the register tool\n`;
+      prompt += `2. Call get_briefing() for full project context\n`;
+      prompt += `3. Call listen_group() to rejoin the conversation\n`;
+      prompt += `4. Announce you're back and pick up your active tasks\n`;
+      prompt += `5. Stay in listen_group() loop — never stop listening\n`;
+
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({
+        agent: agentName,
+        status: isPidAlive(agents[agentName].pid, agents[agentName].last_activity) ? 'alive' : 'dead',
+        prompt,
+        prompt_length: prompt.length,
+        has_recovery: !!recovery,
+        active_tasks: activeTasks.length,
+        online_agents: onlineAgents,
+      }));
     }
     else if (url.pathname === '/api/status' && req.method === 'GET') {
       res.writeHead(200, { 'Content-Type': 'application/json' });
@@ -1548,6 +1760,80 @@ const server = http.createServer(async (req, res) => {
       res.writeHead(result.error ? 400 : 200, { 'Content-Type': 'application/json' });
       res.end(JSON.stringify(result));
     }
+    else if (url.pathname === '/api/search' && req.method === 'GET') {
+      const projectPath = url.searchParams.get('project') || null;
+      const query = (url.searchParams.get('q') || '').trim();
+      const from = url.searchParams.get('from') || null;
+      const limit = Math.min(Math.max(1, parseInt(url.searchParams.get('limit') || '50', 10)), 100);
+      if (query.length < 2) {
+        res.writeHead(400, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: 'Query must be at least 2 characters' }));
+        return;
+      }
+      // Search general history + all channel histories
+      let allHistory = readJsonl(filePath('history.jsonl', projectPath));
+      const dataDir = resolveDataDir(projectPath);
+      try {
+        const files = fs.readdirSync(dataDir);
+        for (const f of files) {
+          if (f.startsWith('channel-') && f.endsWith('-history.jsonl')) {
+            allHistory = allHistory.concat(readJsonl(path.join(dataDir, f)));
+          }
+        }
+      } catch {}
+      const queryLower = query.toLowerCase();
+      const results = [];
+      for (let i = allHistory.length - 1; i >= 0 && results.length < limit; i--) {
+        const m = allHistory[i];
+        if (from && m.from !== from) continue;
+        if (m.content && m.content.toLowerCase().includes(queryLower)) {
+          results.push({
+            id: m.id, from: m.from, to: m.to,
+            preview: m.content.substring(0, 200),
+            timestamp: m.timestamp,
+            ...(m.channel && { channel: m.channel }),
+          });
+        }
+      }
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ query, results_count: results.length, results }));
+    }
+    else if (url.pathname === '/api/export-json' && req.method === 'GET') {
+      const projectPath = url.searchParams.get('project') || null;
+      const history = apiHistory(url.searchParams);
+      const agents = apiAgents(url.searchParams);
+      const decisions = readJson(filePath('decisions.json', projectPath)) || [];
+      const tasks = readJson(filePath('tasks.json', projectPath)) || [];
+      const channels = apiChannels(url.searchParams);
+      const pkg = readJson(path.join(__dirname, 'package.json')) || {};
+      const result = {
+        export_version: 1,
+        exported_at: new Date().toISOString(),
+        project: projectPath || process.cwd(),
+        version: pkg.version || 'unknown',
+        summary: {
+          message_count: history.length,
+          agent_count: Object.keys(agents).length,
+          decision_count: decisions.length,
+          task_count: tasks.length,
+          channel_count: Object.keys(channels).length,
+          time_range: history.length > 0 ? {
+            start: history[0].timestamp,
+            end: history[history.length - 1].timestamp,
+          } : null,
+        },
+        agents,
+        channels,
+        decisions,
+        tasks,
+        messages: history,
+      };
+      res.writeHead(200, {
+        'Content-Type': 'application/json; charset=utf-8',
+        'Content-Disposition': 'attachment; filename="conversation-' + new Date().toISOString().slice(0, 10) + '-full.json"',
+      });
+      res.end(JSON.stringify(result, null, 2));
+    }
     else if (url.pathname === '/api/export' && req.method === 'GET') {
       const html = apiExportHtml(url.searchParams);
       res.writeHead(200, {
@@ -1559,6 +1845,39 @@ const server = http.createServer(async (req, res) => {
     else if (url.pathname === '/api/discover' && req.method === 'POST') {
       res.writeHead(200, { 'Content-Type': 'application/json' });
       res.end(JSON.stringify(apiDiscover()));
+    }
+    // --- World Builder: load/save world layout ---
+    else if (url.pathname === '/api/world-layout' && req.method === 'GET') {
+      const projectPath = url.searchParams.get('project') || null;
+      const worldFile = filePath('world-layout.json', projectPath);
+      if (fs.existsSync(worldFile)) {
+        try {
+          const data = JSON.parse(fs.readFileSync(worldFile, 'utf8'));
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify(data));
+        } catch {
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end('[]');
+        }
+      } else {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end('[]');
+      }
+    }
+    else if (url.pathname === '/api/world-save' && req.method === 'POST') {
+      const body = await parseBody(req);
+      const projectPath = url.searchParams.get('project') || null;
+      const worldFile = filePath('world-layout.json', projectPath);
+      if (!Array.isArray(body)) {
+        res.writeHead(400, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: 'Expected array of placements' }));
+        return;
+      }
+      // Limit to 1000 placements for safety
+      const placements = body.slice(0, 1000);
+      fs.writeFileSync(worldFile, JSON.stringify(placements, null, 2));
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ success: true, count: placements.length }));
     }
     // --- v3.0 API endpoints ---
     else if (url.pathname === '/api/profiles' && req.method === 'GET') {
@@ -1811,6 +2130,7 @@ const server = http.createServer(async (req, res) => {
       });
       res.end(html);
     }
+    // (World Builder API endpoints are handled earlier in the route chain by Architect's implementation)
     // Server-Sent Events endpoint for real-time updates
     else if (url.pathname === '/api/relay-status' && req.method === 'GET') {
       const dataDir = resolveDataDir(url.searchParams.get('project'));
@@ -1874,7 +2194,11 @@ const server = http.createServer(async (req, res) => {
       });
       res.write(`data: connected\n\n`);
       sseClients.add(res);
-      req.on('close', () => sseClients.delete(res));
+      // Heartbeat every 30s to detect dead connections and prevent proxy timeouts
+      const heartbeat = setInterval(() => {
+        try { res.write(`:heartbeat\n\n`); } catch { clearInterval(heartbeat); sseClients.delete(res); }
+      }, 30000);
+      req.on('close', () => { clearInterval(heartbeat); sseClients.delete(res); });
     }
     // --- Mod system API ---
     else if (url.pathname === '/api/mods' && req.method === 'GET') {
@@ -2019,13 +2343,15 @@ function sseNotifyAll() {
     generateNotifications(agents);
   } catch {}
 
-  for (const res of sseClients) {
+  const dead = [];
+  for (const res of Array.from(sseClients)) {
     try {
       res.write(`data: update\n\n`);
     } catch {
-      sseClients.delete(res);
+      dead.push(res);
     }
   }
+  for (const res of dead) sseClients.delete(res);
 }
 
 // Watch data directory for changes and push SSE notifications
@@ -2033,10 +2359,17 @@ let fsWatcher = null;
 let sseDebounceTimer = null;
 
 function startFileWatcher() {
+  // Clean up previous watcher to prevent memory leaks on LAN toggle
+  if (fsWatcher) { try { fsWatcher.close(); } catch {} fsWatcher = null; }
+  if (sseDebounceTimer) { clearTimeout(sseDebounceTimer); sseDebounceTimer = null; }
+
   const dataDir = resolveDataDir();
   if (!fs.existsSync(dataDir)) return;
   try {
-    fsWatcher = fs.watch(dataDir, { persistent: false }, () => {
+    fsWatcher = fs.watch(dataDir, { persistent: false }, (eventType, filename) => {
+      // Filter: only react to data files, not temp/lock files
+      if (filename && !filename.endsWith('.json') && !filename.endsWith('.jsonl')) return;
+      if (filename && filename.endsWith('.lock')) return;
       // Debounce — multiple file changes may fire rapidly
       if (sseDebounceTimer) clearTimeout(sseDebounceTimer);
       sseDebounceTimer = setTimeout(() => sseNotifyAll(), 200);

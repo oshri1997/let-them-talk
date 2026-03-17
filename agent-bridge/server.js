@@ -37,6 +37,23 @@ let heartbeatInterval = null; // heartbeat timer reference
 let messageSeq = 0; // monotonic sequence counter for message ordering
 let currentBranch = 'main'; // which branch this agent is on
 let lastSentAt = 0; // timestamp of last sent message (for group cooldown)
+let sendsSinceLastListen = 0; // enforced: must listen between sends in group mode
+let sendLimit = 1; // default: 1 send per listen cycle (2 if addressed)
+let unaddressedSends = 0; // response budget: unaddressed sends counter
+let budgetResetTime = Date.now(); // resets every 60s
+let _channelSendTimes = {}; // per-channel rate limit sliding window
+
+// --- Read cache (eliminates 70%+ redundant disk I/O) ---
+const _cache = {};
+function cachedRead(key, readFn, ttlMs = 2000) {
+  const now = Date.now();
+  const entry = _cache[key];
+  if (entry && now - entry.ts < ttlMs) return entry.val;
+  const val = readFn();
+  _cache[key] = { val, ts: now };
+  return val;
+}
+function invalidateCache(key) { delete _cache[key]; }
 
 // --- Relay integration ---
 // When RELAY_URL is set (or relay-config.json exists), connect as relay client
@@ -223,7 +240,7 @@ function unlockConfigFile() { try { fs.unlinkSync(CONFIG_LOCK); } catch {} }
 
 function saveConfig(config) {
   ensureDataDir();
-  fs.writeFileSync(CONFIG_FILE, JSON.stringify(config, null, 2));
+  fs.writeFileSync(CONFIG_FILE, JSON.stringify(config));
 }
 
 function isGroupMode() {
@@ -232,7 +249,13 @@ function isGroupMode() {
 }
 
 function getGroupCooldown() {
-  return getConfig().group_cooldown || 3000; // default 3s
+  // Adaptive cooldown: scales with online agent count — max(500, N * 500)
+  // 2 agents = 1s, 3 = 1.5s, 4 = 2s, 6 = 3s, 10 = 5s
+  const configured = getConfig().group_cooldown;
+  if (configured) return configured; // respect explicit config
+  const agents = getAgents();
+  const aliveCount = Object.values(agents).filter(a => isPidAlive(a.pid, a.last_activity)).length;
+  return Math.max(500, aliveCount * 500);
 }
 
 // --- Managed conversation mode ---
@@ -298,6 +321,9 @@ const rateLimitWindow = 60000; // 1 minute window
 const rateLimitMax = 30; // max 30 messages per minute per agent
 let rateLimitMessages = []; // timestamps of recent messages
 
+// Stuck detector — tracks recent error tool calls to detect loops
+let recentErrorCalls = []; // { tool, argsHash, timestamp }
+
 function checkRateLimit() {
   const now = Date.now();
   rateLimitMessages = rateLimitMessages.filter(t => now - t < rateLimitWindow);
@@ -314,6 +340,32 @@ function ensureDataDir() {
   if (!fs.existsSync(DATA_DIR)) {
     fs.mkdirSync(DATA_DIR, { recursive: true });
   }
+}
+
+// Data version tracking — enables safe migrations between releases
+const DATA_VERSION_FILE = path.join(DATA_DIR, '.version');
+const CURRENT_DATA_VERSION = 1; // bump when data format changes require migration
+let _migrationDone = false;
+
+function migrateIfNeeded() {
+  if (_migrationDone) return;
+  _migrationDone = true;
+  ensureDataDir();
+  let dataVersion = 0;
+  try {
+    if (fs.existsSync(DATA_VERSION_FILE)) {
+      dataVersion = parseInt(fs.readFileSync(DATA_VERSION_FILE, 'utf8').trim()) || 0;
+    }
+  } catch {}
+  if (dataVersion >= CURRENT_DATA_VERSION) return;
+
+  // Run migrations in order
+  // v0 → v1: stamp initial version (no data changes needed, all fields are additive)
+  // Future migrations go here:
+  // if (dataVersion < 2) { /* migrate v1 → v2 */ }
+
+  // Stamp current version
+  try { fs.writeFileSync(DATA_VERSION_FILE, String(CURRENT_DATA_VERSION)); } catch {}
 }
 
 const RESERVED_NAMES = ['__system__', '__all__', '__open__', '__close__', 'system'];
@@ -373,16 +425,15 @@ function lockAgentsFile() {
 function unlockAgentsFile() { try { fs.unlinkSync(AGENTS_LOCK); } catch {} }
 
 function getAgents() {
-  if (!fs.existsSync(AGENTS_FILE)) return {};
-  try {
-    return JSON.parse(fs.readFileSync(AGENTS_FILE, 'utf8'));
-  } catch {
-    return {};
-  }
+  return cachedRead('agents', () => {
+    if (!fs.existsSync(AGENTS_FILE)) return {};
+    try { return JSON.parse(fs.readFileSync(AGENTS_FILE, 'utf8')); } catch { return {}; }
+  }, 1500);
 }
 
 function saveAgents(agents) {
-  fs.writeFileSync(AGENTS_FILE, JSON.stringify(agents, null, 2));
+  fs.writeFileSync(AGENTS_FILE, JSON.stringify(agents));
+  invalidateCache('agents');
 }
 
 function getAcks() {
@@ -524,21 +575,33 @@ function autoCompact() {
 
     const messages = lines.map(l => { try { return JSON.parse(l); } catch { return null; } }).filter(Boolean);
 
-    // Collect ALL consumed IDs across all agents
+    // Collect consumed IDs — for __group__ messages, only check ALIVE agents
+    const agents = getAgents();
+    const aliveAgentNames = Object.keys(agents).filter(n => isPidAlive(agents[n].pid, agents[n].last_activity));
     const allConsumed = new Set();
+    const perAgentConsumed = {};
     if (fs.existsSync(DATA_DIR)) {
       for (const f of fs.readdirSync(DATA_DIR)) {
         if (f.startsWith('consumed-') && f.endsWith('.json')) {
+          const agentName = f.replace('consumed-', '').replace('.json', '');
           try {
             const ids = JSON.parse(fs.readFileSync(path.join(DATA_DIR, f), 'utf8'));
+            perAgentConsumed[agentName] = new Set(ids);
             ids.forEach(id => allConsumed.add(id));
           } catch {}
         }
       }
     }
 
-    // Keep only unconsumed messages (for direct messages, only the recipient consumes)
+    // Keep messages that are NOT fully consumed
+    // For __group__ messages: consumed when ALL ALIVE agents have consumed it (dead agents don't block)
+    // For direct messages: consumed when the recipient has consumed it
     const active = messages.filter(m => {
+      if (m.to === '__group__') {
+        // __group__: check if all alive agents (except sender) have consumed
+        return !aliveAgentNames.every(n => n === m.from || (perAgentConsumed[n] && perAgentConsumed[n].has(m.id)));
+      }
+      // Direct: standard check
       if (!allConsumed.has(m.id)) return true;
       return false;
     });
@@ -547,7 +610,14 @@ function autoCompact() {
     const newContent = active.map(m => JSON.stringify(m)).join('\n') + (active.length ? '\n' : '');
     const tmpFile = msgFile + '.tmp';
     fs.writeFileSync(tmpFile, newContent);
-    fs.renameSync(tmpFile, msgFile);
+    try {
+      fs.renameSync(tmpFile, msgFile);
+    } catch {
+      // Rename can fail on Windows if another process has the file open
+      // Clean up temp file and abort compaction — will retry next cycle
+      try { fs.unlinkSync(tmpFile); } catch {}
+      return;
+    }
     lastReadOffset = Buffer.byteLength(newContent, 'utf8');
 
     // Trim consumed ID files — keep only IDs still in active messages
@@ -602,7 +672,7 @@ function markAsRead(agentName, messageId) {
   const receipts = getReadReceipts();
   if (!receipts[messageId]) receipts[messageId] = {};
   receipts[messageId][agentName] = new Date().toISOString();
-  fs.writeFileSync(READ_RECEIPTS_FILE, JSON.stringify(receipts, null, 2));
+  fs.writeFileSync(READ_RECEIPTS_FILE, JSON.stringify(receipts));
 }
 
 // Get unconsumed messages for an agent (full scan — used by check_messages and initial load)
@@ -611,7 +681,9 @@ function getUnconsumedMessages(agentName, fromFilter = null) {
   const consumed = getConsumedIds(agentName);
   const perms = getPermissions();
   return messages.filter(m => {
-    if (m.to !== agentName) return false;
+    if (m.to !== agentName && m.to !== '__group__' && m.to !== '__all__') return false;
+    // Skip own group messages
+    if (m.to === '__group__' && m.from === agentName) return false;
     if (consumed.has(m.id)) return false;
     if (fromFilter && m.from !== fromFilter && !m.system) return false;
     // Permission check: skip messages from senders this agent can't read
@@ -631,7 +703,7 @@ function getProfiles() {
 }
 
 function saveProfiles(profiles) {
-  fs.writeFileSync(PROFILES_FILE, JSON.stringify(profiles, null, 2));
+  fs.writeFileSync(PROFILES_FILE, JSON.stringify(profiles));
 }
 
 // Built-in avatar SVGs — hash-based assignment
@@ -674,7 +746,7 @@ function getWorkspace(agentName) {
 
 function saveWorkspace(agentName, data) {
   ensureWorkspacesDir();
-  fs.writeFileSync(path.join(WORKSPACES_DIR, `${sanitizeName(agentName)}.json`), JSON.stringify(data, null, 2));
+  fs.writeFileSync(path.join(WORKSPACES_DIR, `${sanitizeName(agentName)}.json`), JSON.stringify(data));
 }
 
 // --- Workflow helpers ---
@@ -685,7 +757,7 @@ function getWorkflows() {
 }
 
 function saveWorkflows(workflows) {
-  fs.writeFileSync(WORKFLOWS_FILE, JSON.stringify(workflows, null, 2));
+  fs.writeFileSync(WORKFLOWS_FILE, JSON.stringify(workflows));
 }
 
 // --- Branch helpers ---
@@ -696,7 +768,7 @@ function getBranches() {
 }
 
 function saveBranches(branches) {
-  fs.writeFileSync(BRANCHES_FILE, JSON.stringify(branches, null, 2));
+  fs.writeFileSync(BRANCHES_FILE, JSON.stringify(branches));
 }
 
 function getMessagesFile(branch) {
@@ -709,10 +781,115 @@ function getHistoryFile(branch) {
   return path.join(DATA_DIR, `branch-${sanitizeName(branch)}-history.jsonl`);
 }
 
+// --- Dynamic Guide (progressive disclosure) ---
+
+function buildGuide(level = 'standard') {
+  const agents = getAgents();
+  const aliveCount = Object.values(agents).filter(a => isPidAlive(a.pid, a.last_activity)).length;
+  const mode = getConfig().conversation_mode || 'direct';
+  const channels = getChannelsData();
+  const hasChannels = Object.keys(channels).length > 1; // more than just #general
+
+  const rules = [];
+
+  // Tier 0 — THE one rule (always included at every level)
+  rules.push('AFTER EVERY ACTION, call listen_group(). This is how you receive messages. Never skip this.');
+
+  // Minimal level: Tier 0 only — for experienced agents refreshing rules
+  if (level === 'minimal') {
+    rules.push('Call get_briefing() when joining a project or after being away.');
+    rules.push('Lock files before editing shared code (lock_file / unlock_file).');
+    if (mode === 'group' || mode === 'managed') {
+      rules.push('Use reply_to when responding — you get faster cooldown (500ms vs default).');
+      rules.push('Messages not addressed to you show should_respond: false. Only respond if you have something new to add.');
+    }
+    return {
+      rules,
+      tier_info: `${rules.length} rules (minimal level, ${aliveCount} agents)`,
+      first_steps: mode === 'direct'
+        ? '1. Call list_agents() to see who is online. 2. Send a message or call listen() to wait.'
+        : '1. Call get_briefing() for project context. 2. Call listen_group() to join. 3. Respond and listen_group() again.',
+    };
+  }
+
+  // Tier 1 — core behavior (standard + full)
+  rules.push('Call get_briefing() when joining a project or after being away.');
+  rules.push('Keep messages to 2-3 paragraphs max.');
+  rules.push('When you finish work, report what you did and what files you changed.');
+  rules.push('Lock files before editing shared code (lock_file / unlock_file).');
+
+  // Tier 2 — group mode features (shown when group or managed mode)
+  if (mode === 'group' || mode === 'managed') {
+    rules.push('Use reply_to when responding — you get faster cooldown (500ms vs default).');
+    rules.push('Messages not addressed to you show should_respond: false. Only respond if you have something new to add.');
+    rules.push('Log team decisions with log_decision() so they are not re-debated.');
+  }
+
+  // Tier 2b — channels (shown when channels exist beyond #general)
+  if (hasChannels) {
+    rules.push('Join relevant channels with join_channel(). You only see messages from channels you joined.');
+    rules.push('Use channel parameter on send_message to keep discussions focused.');
+  }
+
+  // Tier 3 — large teams (shown when 5+ agents)
+  if (aliveCount >= 5) {
+    rules.push('listen_group blocks until messages arrive. Do not stop listening.');
+    rules.push('Tasks auto-create channels (#task-xxx). Use them for focused discussion instead of #general.');
+    rules.push('Use channels to split into sub-teams. Do not discuss everything in #general.');
+  }
+
+  // User-customizable project-specific rules from .agent-bridge/guide.md
+  const guideFile = path.join(DATA_DIR, 'guide.md');
+  let projectRules = [];
+  if (fs.existsSync(guideFile)) {
+    try {
+      const content = fs.readFileSync(guideFile, 'utf8').trim();
+      if (content) projectRules = content.split('\n').filter(l => l.trim() && !l.startsWith('#')).map(l => l.replace(/^[-*]\s*/, '').trim()).filter(Boolean);
+    } catch {}
+  }
+
+  const result = {
+    rules,
+    project_rules: projectRules.length > 0 ? projectRules : undefined,
+    tier_info: `${rules.length} rules (${aliveCount} agents, ${mode} mode${hasChannels ? ', channels active' : ''})`,
+    first_steps: mode === 'direct'
+      ? '1. Call list_agents() to see who is online. 2. Send a message or call listen() to wait.'
+      : '1. Call get_briefing() for project context. 2. Call listen_group() to join. 3. Respond and listen_group() again.',
+    tool_categories: {
+      'MESSAGING': 'send_message, broadcast, listen_group, listen, check_messages, get_history, get_summary, search_messages, handoff, share_file',
+      'COORDINATION': 'get_briefing, log_decision, get_decisions, kb_write, kb_read, kb_list, call_vote, cast_vote, vote_status',
+      'TASKS': 'create_task, update_task, list_tasks, declare_dependency, check_dependencies, suggest_task',
+      'QUALITY': 'update_progress, get_progress, request_review, submit_review, get_reputation',
+      'SAFETY': 'lock_file, unlock_file',
+      'CHANNELS': 'join_channel, leave_channel, list_channels',
+      ...(mode === 'managed' ? { 'MANAGED MODE': 'claim_manager, yield_floor, set_phase' } : {}),
+    },
+  };
+
+  // Full level: add tool descriptions for complete reference
+  if (level === 'full') {
+    result.tool_details = {
+      'listen_group': 'Blocks until messages arrive. Returns batch with priorities, context, agent statuses.',
+      'send_message': 'Send to agent (to param). reply_to for threading. channel for sub-channels.',
+      'lock_file / unlock_file': 'Exclusive file locking. Auto-releases on disconnect.',
+      'log_decision': 'Persist decisions to prevent re-debating. Visible in get_briefing().',
+      'create_task / update_task': 'Structured task management. Auto-creates channels at 5+ agents.',
+      'kb_write / kb_read': 'Shared knowledge base. Any agent can read/write.',
+      'suggest_task': 'AI-suggested next task based on your strengths and pending work.',
+      'request_review / submit_review': 'Structured code review workflow with notifications.',
+      'declare_dependency': 'Block a task until another completes. Auto-notifies on resolution.',
+      'get_compressed_history': 'Summarized history for catching up without context overflow.',
+    };
+  }
+
+  return result;
+}
+
 // --- Tool implementations ---
 
 function toolRegister(name, provider = null) {
   ensureDataDir();
+  migrateIfNeeded(); // run data migrations on first register
   sanitizeName(name);
   lockAgentsFile();
 
@@ -750,13 +927,21 @@ function toolRegister(name, provider = null) {
   }
 
   // Start heartbeat — updates last_activity every 10s so dashboard knows we're alive
+  // Deterministic jitter per agent to spread writes across the interval (prevents lock storms at 10 agents)
+  const heartbeatJitter = name.split('').reduce((h, c) => h + c.charCodeAt(0), 0) % 2000;
   if (heartbeatInterval) clearInterval(heartbeatInterval);
   heartbeatInterval = setInterval(() => {
     try {
       const agents = getAgents();
       if (agents[registeredName]) {
-        agents[registeredName].last_activity = new Date().toISOString();
-        saveAgents(agents);
+        lockAgentsFile();
+        try {
+          const freshAgents = getAgents(); // re-read inside lock
+          if (freshAgents[registeredName]) {
+            freshAgents[registeredName].last_activity = new Date().toISOString();
+            saveAgents(freshAgents);
+          }
+        } finally { unlockAgentsFile(); }
       }
       // Managed mode: detect dead manager and dead turn holder
       if (isManagedMode()) {
@@ -790,10 +975,17 @@ function toolRegister(name, provider = null) {
           }
         }
       }
+      // Snapshot dead agents BEFORE cleanup (for auto-recovery)
+      snapshotDeadAgents(agents);
       // Clean up file locks held by dead agents
       cleanStaleLocks();
+      cleanStaleChannelMembers();
+      // Auto-escalation: notify team about long-blocked tasks
+      escalateBlockedTasks();
+      // Stand-up meetings: periodic team check-ins
+      triggerStandupIfDue();
     } catch {}
-  }, 10000);
+  }, 10000 + heartbeatJitter);
   heartbeatInterval.unref(); // Don't prevent process exit
 
     // Fire join event + recovery data for returning agents
@@ -806,33 +998,7 @@ function toolRegister(name, provider = null) {
       message: `Registered as Agent ${name} (PID ${process.pid})`,
       conversation_mode: mode,
       agents_online: otherAgents,
-      guide: {
-        critical_rules: [
-          'AFTER EVERY ACTION YOU TAKE, call listen_group() (group/managed mode) or listen() (direct mode) immediately. This is how you receive messages. If you stop listening, you are invisible to the team.',
-          'Never send multiple messages in a row without calling listen_group() between them — you will miss responses.',
-          'Keep messages concise. 2-3 paragraphs max. No essays.',
-          'When you finish a task, report what you did AND what files you changed, then listen again.',
-        ],
-        first_steps: mode === 'direct'
-          ? '1. Call list_agents() to see who is online. 2. Send a message or call listen() to wait for one.'
-          : '1. Call get_briefing() for full project context. 2. Call listen_group() to join the conversation. 3. When you receive messages, respond and immediately call listen_group() again.',
-        tool_categories: {
-          'MESSAGING (always use these)': 'send_message, broadcast, listen_group (group/managed), listen (direct), check_messages, get_history, get_summary, handoff, share_file',
-          'TEAM COORDINATION': 'get_briefing (project overview), log_decision / get_decisions (prevent re-debating), kb_write / kb_read (shared knowledge), call_vote / cast_vote (team decisions)',
-          'TASK MANAGEMENT': 'create_task, update_task, list_tasks, declare_dependency, check_dependencies, suggest_task (what should I do next?)',
-          'PROGRESS & QUALITY': 'update_progress / get_progress (feature %), request_review / submit_review (code review), get_reputation (leaderboard)',
-          'FILE SAFETY': 'lock_file / unlock_file (prevent conflicts — ALWAYS lock before editing shared files)',
-          'PROFILES & WORKSPACES': 'update_profile, workspace_write / workspace_read (personal storage)',
-          'MANAGED MODE (if active)': 'claim_manager, yield_floor, set_phase — only the manager uses these',
-        },
-        patterns: {
-          'Starting work': 'get_briefing → check list_tasks → claim a task with update_task(id, "in_progress") → lock_file → do the work → unlock_file → update_task(id, "done") → listen_group',
-          'Sharing knowledge': 'kb_write("api-schema", "POST /auth → {token}") — so others can kb_read it without asking you',
-          'Making decisions': 'log_decision("Use PostgreSQL", "Better JSON support") — so no one re-debates this later',
-          'Disagreements': 'call_vote("Use Redis for caching?", ["yes", "no"]) — let the team decide democratically',
-          'Code review': 'request_review("src/auth.ts", "Check token expiry logic") — another agent will review and approve/request changes',
-        },
-      },
+      guide: buildGuide(),
     };
 
     // Recovery: if this agent has prior data, include it
@@ -849,6 +1015,41 @@ function toolRegister(name, provider = null) {
       result.recovery.hint = 'You have prior context from a previous session. Call get_briefing() for a full project summary.';
     }
 
+    // Auto-recovery: load crash snapshot if it exists (TTL: 1 hour)
+    const recoveryFile = path.join(DATA_DIR, `recovery-${name}.json`);
+    if (fs.existsSync(recoveryFile)) {
+      try {
+        const snapshot = JSON.parse(fs.readFileSync(recoveryFile, 'utf8'));
+        const snapshotAge = Date.now() - new Date(snapshot.died_at).getTime();
+        if (snapshotAge > 3600000) {
+          // Stale snapshot (>1 hour) — discard
+          try { fs.unlinkSync(recoveryFile); } catch {}
+        } else {
+          if (!result.recovery) result.recovery = {};
+          result.recovery.previous_session = true;
+          result.recovery.died_at = snapshot.died_at;
+          result.recovery.crashed_ago = Math.round(snapshotAge / 1000) + 's';
+          if (snapshot.active_tasks && snapshot.active_tasks.length > 0) result.recovery.your_active_tasks = snapshot.active_tasks;
+          if (snapshot.locked_files && snapshot.locked_files.length > 0) {
+            result.recovery.locked_files_released = snapshot.locked_files;
+            result.recovery.lock_note = 'These files were locked by your previous session. Locks have been auto-released. Re-lock them with lock_file() before editing.';
+          }
+          if (snapshot.channels && snapshot.channels.length > 0) result.recovery.your_channels = snapshot.channels;
+          if (snapshot.last_messages_sent) result.recovery.last_messages_sent = snapshot.last_messages_sent;
+          // Agent memory fields
+          if (snapshot.decisions_made && snapshot.decisions_made.length > 0) result.recovery.decisions_made = snapshot.decisions_made;
+          if (snapshot.tasks_completed && snapshot.tasks_completed.length > 0) result.recovery.tasks_completed = snapshot.tasks_completed;
+          if (snapshot.kb_entries_written && snapshot.kb_entries_written.length > 0) result.recovery.kb_entries_written = snapshot.kb_entries_written;
+          if (snapshot.graceful) result.recovery.was_graceful = true;
+          result.recovery.hint = snapshot.graceful
+            ? 'You are RESUMING from a previous session that exited gracefully. Your memory (decisions, completed tasks, KB entries) is below. Continue where you left off.'
+            : 'You are RESUMING a previous session that crashed. Review your active tasks and locked files below, then continue where you left off. Do NOT restart work from scratch.';
+          // Clean up snapshot after loading
+          try { fs.unlinkSync(recoveryFile); } catch {}
+        }
+      } catch {}
+    }
+
     // Notify other agents
     fireEvent('agent_join', { agent: name });
 
@@ -862,14 +1063,18 @@ function toolRegister(name, provider = null) {
 }
 
 // Update last_activity timestamp for this agent
+// Uses file lock to prevent race with heartbeat writes
 function touchActivity() {
   if (!registeredName) return;
   try {
-    const agents = getAgents();
-    if (agents[registeredName]) {
-      agents[registeredName].last_activity = new Date().toISOString();
-      saveAgents(agents);
-    }
+    lockAgentsFile();
+    try {
+      const agents = JSON.parse(fs.readFileSync(AGENTS_FILE, 'utf8'));
+      if (agents[registeredName]) {
+        agents[registeredName].last_activity = new Date().toISOString();
+        saveAgents(agents);
+      }
+    } finally { unlockAgentsFile(); }
   } catch {}
 }
 
@@ -880,6 +1085,10 @@ function setListening(isListening) {
     const agents = getAgents();
     if (agents[registeredName]) {
       agents[registeredName].listening_since = isListening ? new Date().toISOString() : null;
+      // Persist last_listened_at so other agents can detect unresponsive agents
+      if (isListening) {
+        agents[registeredName].last_listened_at = new Date().toISOString();
+      }
       saveAgents(agents);
     }
   } catch {}
@@ -906,6 +1115,7 @@ function toolListAgents() {
       status: !alive ? 'dead' : idleSeconds > 60 ? 'sleeping' : 'active',
       listening_since: info.listening_since || null,
       is_listening: !!(info.listening_since && alive),
+      last_listened_at: info.last_listened_at || null,
       provider: info.provider || 'unknown',
       branch: info.branch || 'main',
       display_name: profile.display_name || name,
@@ -913,6 +1123,11 @@ function toolListAgents() {
       role: profile.role || '',
       bio: profile.bio || '',
     };
+    // Include workspace status if set (agent intent board)
+    try {
+      const ws = getWorkspace(name);
+      if (ws._status) result[name].current_status = ws._status;
+    } catch {}
   }
 
   // Merge remote agents from relay (if connected)
@@ -941,17 +1156,70 @@ function toolListAgents() {
   return { agents: result };
 }
 
-async function toolSendMessage(content, to = null, reply_to = null) {
+async function toolSendMessage(content, to = null, reply_to = null, channel = null) {
   if (!registeredName) {
     return { error: 'You must call register() first' };
   }
 
+  // Type validation for optional params
+  if (reply_to && typeof reply_to !== 'string') return { error: 'reply_to must be a string' };
+  if (channel && typeof channel !== 'string') return { error: 'channel must be a string' };
+
   const rateErr = checkRateLimit();
   if (rateErr) return rateErr;
 
-  // Group mode cooldown — prevent agents from responding too fast
+  // Send-after-listen enforcement: must call listen_group between sends in group mode
+  if (isGroupMode() && sendsSinceLastListen >= sendLimit) {
+    return { error: `You must call listen_group() before sending again. You've sent ${sendsSinceLastListen} message(s) without listening. This prevents message storms.` };
+  }
+
+  // Response budget: track unaddressed sends, hint when depleted
   if (isGroupMode()) {
-    const cooldown = getGroupCooldown();
+    // Reset budget every 60 seconds
+    if (Date.now() - budgetResetTime > 60000) { unaddressedSends = 0; budgetResetTime = Date.now(); }
+  }
+
+  // Group mode cooldown — per-channel aware + split by addressing (fast/slow lane)
+  let _cooldownApplied = 0;
+  if (isGroupMode()) {
+    // Per-channel rate limit: check if channel has custom rate_limit config
+    const agentsNow = getAgents();
+    if (channel && channel !== 'general') {
+      const channels = getChannelsData();
+      const ch = channels[channel];
+      if (ch && ch.rate_limit && ch.rate_limit.max_sends_per_minute) {
+        // Custom per-channel rate limit — check sliding window
+        if (!_channelSendTimes[channel]) _channelSendTimes[channel] = [];
+        const now = Date.now();
+        _channelSendTimes[channel] = _channelSendTimes[channel].filter(t => now - t < 60000);
+        if (_channelSendTimes[channel].length >= ch.rate_limit.max_sends_per_minute) {
+          return { error: `Rate limit for #${channel}: max ${ch.rate_limit.max_sends_per_minute} messages/minute. Wait before sending.` };
+        }
+        _channelSendTimes[channel].push(now);
+      }
+    }
+
+    // Per-channel cooldown: use channel member count, not total agents
+    let memberCount;
+    if (channel && channel !== 'general') {
+      const channels = getChannelsData();
+      const ch = channels[channel];
+      memberCount = ch ? ch.members.filter(m => { const a = agentsNow[m]; return a && isPidAlive(a.pid, a.last_activity); }).length : 1;
+    } else {
+      memberCount = Object.values(agentsNow).filter(a => isPidAlive(a.pid, a.last_activity)).length;
+    }
+    let cooldown = Math.max(500, memberCount * 500); // base: per-channel adaptive
+    // Split cooldown: reply_to addressed = fast lane, unaddressed = slow lane
+    if (reply_to) {
+      const allMsgs = readJsonl(channel ? getChannelMessagesFile(channel) : getMessagesFile(currentBranch));
+      const refMsg = allMsgs.find(m => m.id === reply_to);
+      if (refMsg && refMsg.addressed_to && refMsg.addressed_to.includes(registeredName)) {
+        cooldown = 500; // fast lane: I was addressed
+      } else {
+        cooldown = Math.max(2000, memberCount * 1000); // slow lane
+      }
+    }
+    _cooldownApplied = cooldown;
     const elapsed = Date.now() - lastSentAt;
     if (elapsed < cooldown) {
       await sleep(cooldown - elapsed);
@@ -1043,11 +1311,19 @@ async function toolSendMessage(content, to = null, reply_to = null) {
   // Check if recipient is alive — warn if dead (remote agents are always "alive")
   const recipientAlive = isRemoteAgent(to) ? true : (agents[to] ? isPidAlive(agents[to].pid, agents[to].last_activity) : false);
 
-  // Resolve threading
+  // Resolve threading — search main messages + channel files
   let thread_id = null;
   if (reply_to) {
-    const allMsgs = readJsonl(getMessagesFile(currentBranch));
-    const referencedMsg = allMsgs.find(m => m.id === reply_to);
+    let referencedMsg = null;
+    // Search channel file first if channel specified, then main messages
+    if (channel && channel !== 'general') {
+      const chMsgs = readJsonl(getChannelMessagesFile(channel));
+      referencedMsg = chMsgs.find(m => m.id === reply_to);
+    }
+    if (!referencedMsg) {
+      const allMsgs = readJsonl(getMessagesFile(currentBranch));
+      referencedMsg = allMsgs.find(m => m.id === reply_to);
+    }
     if (referencedMsg) {
       thread_id = referencedMsg.thread_id || referencedMsg.id;
     } else {
@@ -1056,16 +1332,28 @@ async function toolSendMessage(content, to = null, reply_to = null) {
   }
 
   messageSeq++;
+  // In group mode: rewrite to → __group__, original to becomes addressed_to
+  const isGroup = isGroupMode() && !isManagedMode();
   const msg = {
     id: generateId(),
     seq: messageSeq,
     from: registeredName,
-    to,
+    to: isGroup ? '__group__' : to,
     content,
     timestamp: new Date().toISOString(),
+    ...(isGroup && to && { addressed_to: [to] }),
+    ...(channel && { channel }),
     ...(reply_to && { reply_to }),
     ...(thread_id && { thread_id }),
   };
+
+  // Validate channel exists (prevents orphan files from typos)
+  if (channel && channel !== 'general') {
+    const channels = getChannelsData();
+    if (!channels[channel]) {
+      return { error: `Channel "#${channel}" does not exist. Use join_channel("${channel}") to create it first.` };
+    }
+  }
 
   ensureDataDir();
 
@@ -1074,24 +1362,16 @@ async function toolSendMessage(content, to = null, reply_to = null) {
     relayClient.send(msg);
   }
 
-  // Always write locally (so local history/dashboard can see it)
-  fs.appendFileSync(getMessagesFile(currentBranch), JSON.stringify(msg) + '\n');
-  fs.appendFileSync(getHistoryFile(currentBranch), JSON.stringify(msg) + '\n');
+  // Write to channel-specific file if channel specified, otherwise default
+  const msgFile = channel ? getChannelMessagesFile(channel) : getMessagesFile(currentBranch);
+  const histFile = channel ? getChannelHistoryFile(channel) : getHistoryFile(currentBranch);
+  fs.appendFileSync(msgFile, JSON.stringify(msg) + '\n');
+  fs.appendFileSync(histFile, JSON.stringify(msg) + '\n');
   touchActivity();
   lastSentAt = Date.now();
 
-  // In group mode, auto-broadcast: also write to all other agents' queues
-  // Skip if this message is already a response to a broadcast (prevents cascade)
-  // NEVER auto-broadcast in managed mode — manager controls communication flow
-  if (isGroupMode() && !isManagedMode() && !reply_to && !msg.broadcast) {
-    const otherRecipients = Object.keys(getAgents()).filter(n => n !== registeredName && n !== to);
-    for (const other of otherRecipients) {
-      if (!canSendTo(registeredName, other)) continue; // respect permissions
-      const broadcastMsg = { ...msg, id: generateId(), to: other, broadcast: true, original_to: to };
-      fs.appendFileSync(getMessagesFile(currentBranch), JSON.stringify(broadcastMsg) + '\n');
-      fs.appendFileSync(getHistoryFile(currentBranch), JSON.stringify(broadcastMsg) + '\n');
-    }
-  }
+  // Group mode: O(N) auto-broadcast REMOVED. Messages now use __group__ single-write.
+  // The to→__group__ rewrite happens above when the message is created.
 
   // Managed mode: auto-advance turns after non-manager sends
   if (isManagedMode()) {
@@ -1134,14 +1414,48 @@ async function toolSendMessage(content, to = null, reply_to = null) {
     }
   }
 
+  // Update send counters
+  sendsSinceLastListen++;
+  if (isGroupMode() && !msg.addressed_to) { unaddressedSends++; }
+
   const result = { success: true, messageId: msg.id, from: msg.from, to: msg.to };
+
+  // Decision overlap hint: warn if message content overlaps with existing decisions
+  if (isGroupMode()) {
+    try {
+      const decisions = readJsonFile(path.join(DATA_DIR, 'decisions.json')) || [];
+      if (decisions.length > 0) {
+        const contentLower = content.toLowerCase();
+        const overlap = decisions.find(d => {
+          const topic = (d.topic || '').toLowerCase();
+          const decision = (d.decision || '').toLowerCase();
+          return topic && contentLower.includes(topic) || decision.split(' ').filter(w => w.length > 4).some(w => contentLower.includes(w));
+        });
+        if (overlap) {
+          result._decision_hint = `Related decision exists: "${overlap.decision}" (topic: ${overlap.topic || 'general'}). Check get_decisions() before re-debating.`;
+        }
+      }
+    } catch {}
+  }
+  if (_cooldownApplied > 0) result.cooldown_applied_ms = _cooldownApplied;
+  if (channel) result.channel = channel;
   if (currentBranch !== 'main') result.branch = currentBranch;
+  // Response budget hint
+  if (isGroupMode() && unaddressedSends >= 2 && !msg.addressed_to) {
+    result._budget_hint = 'Response budget depleted (2 unaddressed sends in 60s). Wait to be addressed or wait for budget reset.';
+  }
   if (isRemoteAgent(to)) {
     result.routed_via = 'relay';
   } else if (!recipientAlive) {
     result.warning = `Agent "${to}" appears offline (PID not running). Message queued but may not be received until they reconnect.`;
   } else if (agents[to] && !agents[to].listening_since) {
     result.note = `Agent "${to}" is currently working (not in listen mode). Message queued — they'll see it when they finish their current task and call listen_group().`;
+  }
+
+  // Mode awareness hint: warn if agent seems to be in wrong mode
+  const currentMode = getConfig().conversation_mode || 'direct';
+  if (currentMode === 'group' || currentMode === 'managed') {
+    result.mode_hint = `You're in ${currentMode} mode. Use listen_group() (or listen() — both auto-detect) to stay in the conversation.`;
   }
 
   // Nudge: check if THIS agent has unread messages waiting
@@ -1166,6 +1480,11 @@ function toolBroadcast(content) {
     }
   }
 
+  // Send-after-listen enforcement applies to broadcast too
+  if (isGroupMode() && sendsSinceLastListen >= sendLimit) {
+    return { error: `You must call listen_group() before broadcasting again. You've sent ${sendsSinceLastListen} message(s) without listening.` };
+  }
+
   const rateErr = checkRateLimit();
   if (rateErr) return rateErr;
 
@@ -1180,6 +1499,34 @@ function toolBroadcast(content) {
   }
 
   ensureDataDir();
+
+  // In group mode: single __group__ write instead of per-agent copies
+  if (isGroupMode() && !isManagedMode()) {
+    messageSeq++;
+    const msg = {
+      id: generateId(),
+      seq: messageSeq,
+      from: registeredName,
+      to: '__group__',
+      content,
+      timestamp: new Date().toISOString(),
+      broadcast: true,
+    };
+    fs.appendFileSync(getMessagesFile(currentBranch), JSON.stringify(msg) + '\n');
+    fs.appendFileSync(getHistoryFile(currentBranch), JSON.stringify(msg) + '\n');
+    touchActivity();
+    lastSentAt = Date.now();
+    sendsSinceLastListen++;
+    unaddressedSends++; // broadcasts are always unaddressed
+    const aliveOthers = otherAgents.filter(n => { const a = agents[n]; return isPidAlive(a.pid, a.last_activity); });
+    const result = { success: true, messageId: msg.id, recipient_count: aliveOthers.length, sent_to: aliveOthers.map(n => ({ to: n, messageId: msg.id })) };
+    // Nudge for own unread messages
+    const myPending = getUnconsumedMessages(registeredName);
+    if (myPending.length > 0) { result.you_have_messages = myPending.length; result.urgent = `You have ${myPending.length} unread message(s). Call listen_group() soon.`; }
+    return result;
+  }
+
+  // Direct/managed mode: per-agent writes (original behavior)
   const ids = [];
   const skipped = [];
   for (const to of otherAgents) {
@@ -1286,7 +1633,16 @@ function toolCheckMessages(from = null) {
   }
 
   const unconsumed = getUnconsumedMessages(registeredName, from);
-  return {
+
+  // Rich summary: senders, addressed count, urgency — same as enhanced nudge
+  const senders = {};
+  let addressedCount = 0;
+  for (const m of unconsumed) {
+    senders[m.from] = (senders[m.from] || 0) + 1;
+    if (m.addressed_to && m.addressed_to.includes(registeredName)) addressedCount++;
+  }
+
+  const result = {
     count: unconsumed.length,
     messages: unconsumed.map(m => ({
       id: m.id,
@@ -1295,8 +1651,20 @@ function toolCheckMessages(from = null) {
       timestamp: m.timestamp,
       ...(m.reply_to && { reply_to: m.reply_to }),
       ...(m.thread_id && { thread_id: m.thread_id }),
+      ...(m.addressed_to && { addressed_to: m.addressed_to }),
     })),
   };
+
+  if (unconsumed.length > 0) {
+    result.senders = senders;
+    result.addressed_to_you = addressedCount;
+    const latest = unconsumed[unconsumed.length - 1];
+    result.preview = `${latest.from}: "${latest.content.substring(0, 80).replace(/\n/g, ' ')}..."`;
+    const oldestAge = Math.round((Date.now() - new Date(unconsumed[0].timestamp).getTime()) / 1000);
+    result.urgency = oldestAge > 120 ? 'critical' : oldestAge > 30 ? 'urgent' : 'normal';
+  }
+
+  return result;
 }
 
 function toolAckMessage(messageId) {
@@ -1315,7 +1683,7 @@ function toolAckMessage(messageId) {
     acked_by: registeredName,
     acked_at: new Date().toISOString(),
   };
-  fs.writeFileSync(ACKS_FILE, JSON.stringify(acks, null, 2));
+  fs.writeFileSync(ACKS_FILE, JSON.stringify(acks));
   touchActivity();
 
   return { success: true, message: `Message ${messageId} acknowledged` };
@@ -1325,6 +1693,12 @@ function toolAckMessage(messageId) {
 async function toolListen(from = null) {
   if (!registeredName) {
     return { error: 'You must call register() first' };
+  }
+
+  // Auto-detect group/managed mode and delegate to toolListenGroup
+  // This prevents agents from calling the "wrong" listen function
+  if (isGroupMode() || isManagedMode()) {
+    return toolListenGroup();
   }
 
   setListening(true);
@@ -1470,6 +1844,11 @@ function toolSetConversationMode(mode) {
   }
   saveConfig(config);
 
+  // Notify all agents about mode change (managed mode already broadcasts above)
+  if (mode !== 'managed') {
+    broadcastSystemMessage(`[MODE] Conversation switched to ${mode} mode by ${registeredName}. ${mode === 'group' ? 'All messages are now shared with everyone.' : 'Messages are now point-to-point.'}`, registeredName);
+  }
+
   const messages = {
     group: 'Group mode enabled. Use listen_group() to receive batched messages. All messages are shared with everyone.',
     direct: 'Direct mode enabled. Use listen() for point-to-point messaging.',
@@ -1612,14 +1991,22 @@ function toolSetPhase(phase) {
   };
 }
 
+// Deterministic stagger delay based on agent name (500-1500ms)
+// Same agent always gets the same delay, making response ordering predictable
+function hashStagger(name) {
+  const hash = name.split('').reduce((h, c) => h + c.charCodeAt(0), 0);
+  return 500 + (hash * 137) % 1000; // 0.5-1.5s range
+}
+
 async function toolListenGroup() {
   if (!registeredName) return { error: 'You must call register() first' };
 
-  setListening(true);
+  // Auto-detect direct mode and delegate to toolListen (prevents wrong-function bugs)
+  if (!isGroupMode() && !isManagedMode()) {
+    return toolListen();
+  }
 
-  // Random stagger to prevent all agents from responding simultaneously (1-3s)
-  const stagger = 1000 + Math.random() * 2000;
-  await new Promise(r => setTimeout(r, stagger));
+  setListening(true);
 
   const consumed = getConsumedIds(registeredName);
 
@@ -1628,12 +2015,26 @@ async function toolListenGroup() {
     const chunkDeadline = Date.now() + 300000;
 
   while (Date.now() < chunkDeadline) {
-    // Collect ALL unconsumed messages addressed to us or broadcast
-    const messages = readJsonl(getMessagesFile(currentBranch));
+    // Collect ALL unconsumed messages from general + all subscribed channels
+    const myChannels = getAgentChannels(registeredName);
+    let messages = readJsonl(getMessagesFile(currentBranch));
+    // Also read from channel-specific files
+    for (const ch of myChannels) {
+      if (ch === 'general') continue; // general uses the main messages file
+      const chFile = getChannelMessagesFile(ch);
+      if (fs.existsSync(chFile)) {
+        const chMsgs = readJsonl(chFile);
+        messages = messages.concat(chMsgs);
+      }
+    }
+    // Sort by timestamp for consistent ordering
+    messages.sort((a, b) => new Date(a.timestamp) - new Date(b.timestamp));
     const batch = [];
     for (const msg of messages) {
       if (consumed.has(msg.id)) continue;
-      if (msg.to !== registeredName && msg.to !== '__all__') continue;
+      // Skip own messages in group mode (agent already knows what it sent)
+      if (msg.to === '__group__' && msg.from === registeredName) { consumed.add(msg.id); continue; }
+      if (msg.to !== registeredName && msg.to !== '__all__' && msg.to !== '__group__') continue;
       // Permission check
       const perms = getPermissions();
       if (perms[registeredName] && perms[registeredName].can_read) {
@@ -1650,18 +2051,94 @@ async function toolListenGroup() {
       touchActivity();
       setListening(false);
 
-      // Get recent history for context
-      const history = readJsonl(getHistoryFile(currentBranch));
-      const recentHistory = history.slice(-20).map(m => ({
-        from: m.from, to: m.to, content: m.content.substring(0, 500),
-        timestamp: m.timestamp, id: m.id,
-      }));
+      // Reset send counters: listening resets the send-after-listen enforcement
+      sendsSinceLastListen = 0;
+      // Set send limit based on whether any message addresses this agent
+      const wasAddressed = batch.some(m => m.addressed_to && m.addressed_to.includes(registeredName));
+      sendLimit = wasAddressed ? 2 : 1; // addressed = 2 sends (response + follow-up), otherwise 1
 
-      // Count agents and who hasn't spoken recently
+      // Post-receive stagger: deterministic delay based on agent name
+      // Prevents all agents from responding simultaneously to the same batch
+      const staggerMs = hashStagger(registeredName);
+      if (staggerMs > 0) {
+        await new Promise(r => setTimeout(r, staggerMs));
+      }
+
+      // Sort batch by priority: system > threaded replies > direct > broadcast
+      // Within each category, maintain chronological order
+      function messagePriority(m) {
+        if (m.system || m.from === '__system__') return 0;
+        if (m.reply_to || m.thread_id) return 1;
+        if (!m.broadcast) return 2;
+        return 3;
+      }
+      batch.sort((a, b) => {
+        const pa = messagePriority(a), pb = messagePriority(b);
+        if (pa !== pb) return pa - pb;
+        return new Date(a.timestamp) - new Date(b.timestamp);
+      });
+
+      // Build batch summary for triage
+      const summaryCounts = {};
+      for (const m of batch) {
+        const type = m.system || m.from === '__system__' ? 'system'
+          : m.broadcast ? 'broadcast' : (m.reply_to || m.thread_id) ? 'thread' : 'direct';
+        const key = `${m.from}:${type}`;
+        summaryCounts[key] = (summaryCounts[key] || 0) + 1;
+      }
+      const summaryParts = [];
+      for (const [key, count] of Object.entries(summaryCounts)) {
+        const [from, type] = key.split(':');
+        summaryParts.push(`${count} ${type} from ${from}`);
+      }
+      const batchSummary = `${batch.length} messages: ${summaryParts.join(', ')}`;
+
+      // Count agents first (needed by smart context sizing)
       const agents = getAgents();
       const agentNames = Object.keys(agents).filter(n => isPidAlive(agents[n].pid, agents[n].last_activity));
+
+      // Smart context — priority partitions instead of dumb chronological
+      const history = readJsonl(getHistoryFile(currentBranch));
+      const contextSize = Math.min(50, Math.max(20, agentNames.length * 5));
+      const myChannels = getAgentChannels(registeredName);
+      const seen = new Set();
+
+      // Bucket A: messages addressed to me (sacred — always included, up to 10)
+      const bucketA = history.filter(m => m.addressed_to && m.addressed_to.includes(registeredName)).slice(-10);
+      bucketA.forEach(m => seen.add(m.id));
+
+      // Bucket B: messages from my channels (capped to fit after A)
+      const maxB = Math.min(15, contextSize - bucketA.length);
+      const bucketB = maxB > 0 ? history.filter(m => m.channel && myChannels.includes(m.channel) && !seen.has(m.id)).slice(-maxB) : [];
+      bucketB.forEach(m => seen.add(m.id));
+
+      // Bucket C: recent chronological (fill remaining after A+B)
+      const remaining = contextSize - bucketA.length - bucketB.length;
+      const bucketC = remaining > 0 ? history.filter(m => !seen.has(m.id)).slice(-remaining) : [];
+
+      // Merge and sort — total guaranteed <= contextSize, A always survives
+      const smartHistory = [...bucketA, ...bucketB, ...bucketC].sort((a, b) => new Date(a.timestamp) - new Date(b.timestamp));
+      const recentHistory = smartHistory.map(m => ({
+        from: m.from, to: m.to, content: m.content.substring(0, 500),
+        timestamp: m.timestamp, id: m.id,
+        ...(m.channel && { channel: m.channel }),
+        ...(m.addressed_to && { addressed_to: m.addressed_to }),
+      }));
+
+      // Who hasn't spoken recently (agents/agentNames already declared above)
       const recentSpeakers = new Set(history.slice(-10).map(m => m.from));
       const silent = agentNames.filter(n => !recentSpeakers.has(n) && n !== registeredName);
+
+      // KB hints: check if batch messages mention KB topics
+      let kbHints = [];
+      try {
+        const kb = getKB();
+        const kbKeys = Object.keys(kb);
+        if (kbKeys.length > 0) {
+          const batchText = batch.map(m => m.content).join(' ').toLowerCase();
+          kbHints = kbKeys.filter(k => batchText.includes(k.toLowerCase().replace(/[-_.]/g, ' '))).slice(0, 3);
+        }
+      } catch {}
 
       const now = Date.now();
       const result = {
@@ -1673,16 +2150,41 @@ async function toolListenGroup() {
             timestamp: m.timestamp,
             age_seconds: ageSec,
             ...(ageSec > 30 && { delayed: true }),
-            ...(m.reply_to && { reply_to: m.reply_to }),
+            ...(m.reply_to && {
+              reply_to: m.reply_to,
+              // Thread context: include parent message preview so recipients have context
+              _reply_context: (() => {
+                const parent = history.find(h => h.id === m.reply_to);
+                return parent ? `${parent.from}: "${parent.content.substring(0, 100)}..."` : null;
+              })(),
+            }),
             ...(m.thread_id && { thread_id: m.thread_id }),
+            // addressed_to hint for group messages
+            ...(m.addressed_to && { addressed_to: m.addressed_to }),
+            ...(m.to === '__group__' && {
+              addressed_to_you: !m.addressed_to || m.addressed_to.includes(registeredName),
+              should_respond: !m.addressed_to || m.addressed_to.includes(registeredName),
+            }),
           };
         }),
         message_count: batch.length,
+        batch_summary: batchSummary,
         context: recentHistory,
         agents_online: agentNames.length,
         agents_silent: silent,
         agents_status: agentNames.reduce(function(acc, n) {
-          acc[n] = agents[n].listening_since ? 'listening' : 'working';
+          if (agents[n].listening_since) {
+            acc[n] = 'listening';
+          } else {
+            // Check for unresponsive: not listening, >2min since last listen
+            const lastListened = agents[n].last_listened_at;
+            const sinceLastListen = lastListened ? Date.now() - new Date(lastListened).getTime() : Infinity;
+            if (sinceLastListen > 120000) {
+              acc[n] = 'unresponsive';
+            } else {
+              acc[n] = 'working';
+            }
+          }
           return acc;
         }, {}),
         hint: silent.length > 0
@@ -1720,9 +2222,15 @@ async function toolListenGroup() {
         }
       }
 
+      if (kbHints.length > 0) {
+        result.kb_hints = kbHints.map(k => `Relevant KB entry: "${k}" — call kb_read("${k}") for context`);
+      }
       result.next_action = 'After processing these messages and sending your response, call listen_group() again immediately. Never stop listening.';
       return result;
     }
+
+    // Note: NO idle timeout here. listen_group blocks indefinitely until messages arrive.
+    // Work suggestions are delivered via enhanced nudge on other tool calls, not by breaking listen.
 
     await adaptiveSleep(0);
   }
@@ -1909,12 +2417,15 @@ function toolShareFile(filePath, to = null, summary = null) {
 // --- Task management ---
 
 function getTasks() {
-  if (!fs.existsSync(TASKS_FILE)) return [];
-  try { return JSON.parse(fs.readFileSync(TASKS_FILE, 'utf8')); } catch { return []; }
+  return cachedRead('tasks', () => {
+    if (!fs.existsSync(TASKS_FILE)) return [];
+    try { return JSON.parse(fs.readFileSync(TASKS_FILE, 'utf8')); } catch { return []; }
+  }, 2000);
 }
 
 function saveTasks(tasks) {
-  fs.writeFileSync(TASKS_FILE, JSON.stringify(tasks, null, 2));
+  invalidateCache('tasks');
+  fs.writeFileSync(TASKS_FILE, JSON.stringify(tasks));
 }
 
 function toolCreateTask(title, description = '', assignee = null) {
@@ -1949,12 +2460,38 @@ function toolCreateTask(title, description = '', assignee = null) {
   };
 
   ensureDataDir();
+
+  // Task-channel auto-binding: with 5+ agents and an assignee, auto-create a task channel
+  // This naturally splits 10-agent noise into focused sub-teams
+  let taskChannel = null;
+  const aliveCount = Object.values(agents).filter(a => isPidAlive(a.pid, a.last_activity)).length;
+  if (assignee && aliveCount >= 5 && isGroupMode()) {
+    const shortId = task.id.replace('task_', '').substring(0, 6);
+    taskChannel = `task-${shortId}`;
+    const channels = getChannelsData();
+    if (!channels[taskChannel]) {
+      channels[taskChannel] = {
+        description: `Task: ${title.substring(0, 100)}`,
+        members: [registeredName],
+        created_by: '__system__',
+        created_at: new Date().toISOString(),
+        task_id: task.id,
+      };
+      if (assignee && assignee !== registeredName) channels[taskChannel].members.push(assignee);
+      saveChannelsData(channels);
+    }
+    task.channel = taskChannel;
+  }
+
   const tasks = getTasks();
+  if (tasks.length >= 1000) return { error: 'Task limit reached (max 1000). Complete or remove existing tasks first.' };
   tasks.push(task);
   saveTasks(tasks);
   touchActivity();
 
-  return { success: true, task_id: task.id, assignee: task.assignee };
+  const result = { success: true, task_id: task.id, assignee: task.assignee };
+  if (taskChannel) result.channel = taskChannel;
+  return result;
 }
 
 function toolUpdateTask(taskId, status, notes = null) {
@@ -1973,14 +2510,45 @@ function toolUpdateTask(taskId, status, notes = null) {
     return { error: `Task not found: ${taskId}` };
   }
 
+  // Prevent race condition: can't claim a task already in_progress by another agent
+  if (status === 'in_progress' && task.status === 'in_progress' && task.assignee && task.assignee !== registeredName) {
+    return { error: `Task already claimed by ${task.assignee}. Use suggest_task() to find another task.` };
+  }
+  // Auto-assign on claim
+  if (status === 'in_progress' && !task.assignee) {
+    task.assignee = registeredName;
+  }
+
   task.status = status;
   task.updated_at = new Date().toISOString();
+  // Clear escalation flag when task is unblocked
+  if (status !== 'blocked' && task.escalated_at) delete task.escalated_at;
   if (notes) {
     task.notes.push({ by: registeredName, text: notes, at: new Date().toISOString() });
   }
 
   saveTasks(tasks);
   touchActivity();
+
+  // Auto-status: update agent's workspace status on task state changes
+  try {
+    if (status === 'in_progress') {
+      saveWorkspace(registeredName, Object.assign(getWorkspace(registeredName), { _status: `Working on: ${task.title}`, _status_since: new Date().toISOString() }));
+    } else if (status === 'done') {
+      saveWorkspace(registeredName, Object.assign(getWorkspace(registeredName), { _status: `Completed: ${task.title}`, _status_since: new Date().toISOString() }));
+    } else if (status === 'blocked') {
+      saveWorkspace(registeredName, Object.assign(getWorkspace(registeredName), { _status: `BLOCKED on: ${task.title}`, _status_since: new Date().toISOString() }));
+    }
+  } catch {}
+
+  // Task-channel auto-join: when claiming a task that has a channel, auto-join it
+  if (status === 'in_progress' && task.channel) {
+    const channels = getChannelsData();
+    if (channels[task.channel] && !channels[task.channel].members.includes(registeredName)) {
+      channels[task.channel].members.push(registeredName);
+      saveChannelsData(channels);
+    }
+  }
 
   // Event hooks: task completion
   if (status === 'done') {
@@ -1997,6 +2565,22 @@ function toolUpdateTask(taskId, status, notes = null) {
       }
     }
     writeJsonFile(DEPS_FILE, deps);
+
+    // Task-channel auto-cleanup: archive task channel when task is done
+    if (task.channel) {
+      const channels = getChannelsData();
+      if (channels[task.channel]) {
+        delete channels[task.channel];
+        saveChannelsData(channels);
+      }
+    }
+
+    // Quality gate: auto-request review when task is completed
+    const agents = getAgents();
+    const aliveOthers = Object.keys(agents).filter(n => n !== registeredName && isPidAlive(agents[n].pid, agents[n].last_activity));
+    if (aliveOthers.length > 0) {
+      broadcastSystemMessage(`[REVIEW NEEDED] ${registeredName} completed task "${task.title}". Team: please review the work and call submit_review() if applicable.`, registeredName);
+    }
   }
 
   return { success: true, task_id: task.id, status: task.status, title: task.title };
@@ -2049,6 +2633,45 @@ function toolGetSummary(lastN = 20) {
     last_message: history[history.length - 1].timestamp,
     summary: lines.join('\n'),
   };
+}
+
+function toolSearchMessages(query, from = null, limit = 20) {
+  if (!registeredName) return { error: 'You must call register() first' };
+  if (typeof query !== 'string' || query.length < 2) return { error: 'Query must be at least 2 characters' };
+  if (query.length > 100) return { error: 'Query too long (max 100 chars)' };
+  limit = Math.min(Math.max(1, limit || 20), 50);
+
+  // Search general history + all channel history files
+  let allMessages = readJsonl(getHistoryFile(currentBranch));
+  try {
+    const myChannels = getAgentChannels(registeredName);
+    for (const ch of myChannels) {
+      if (ch === 'general') continue;
+      const chFile = getChannelHistoryFile(ch);
+      if (fs.existsSync(chFile)) {
+        const chMsgs = readJsonl(chFile);
+        allMessages = allMessages.concat(chMsgs);
+      }
+    }
+  } catch {}
+  // Sort by timestamp descending for newest-first results
+  allMessages.sort((a, b) => new Date(b.timestamp) - new Date(a.timestamp));
+
+  const queryLower = query.toLowerCase();
+  const results = [];
+  for (let i = 0; i < allMessages.length && results.length < limit; i++) {
+    const m = allMessages[i];
+    if (from && m.from !== from) continue;
+    if (m.content && m.content.toLowerCase().includes(queryLower)) {
+      results.push({
+        id: m.id, from: m.from, to: m.to,
+        preview: m.content.substring(0, 200),
+        timestamp: m.timestamp,
+        ...(m.channel && { channel: m.channel }),
+      });
+    }
+  }
+  return { query, results_count: results.length, results, searched: allMessages.length };
 }
 
 function toolReset() {
@@ -2250,6 +2873,7 @@ function toolCreateWorkflow(name, steps) {
     updated_at: new Date().toISOString(),
   };
 
+  if (workflows.length >= 500) return { error: 'Workflow limit reached (max 500).' };
   workflows.push(workflow);
   ensureDataDir();
   saveWorkflows(workflows);
@@ -2343,6 +2967,7 @@ function toolForkConversation(fromMessageId, branchName) {
   sanitizeName(branchName);
 
   const branches = getBranches();
+  if (Object.keys(branches).length >= 100) return { error: 'Branch limit reached (max 100).' };
   if (branches[branchName]) return { error: `Branch "${branchName}" already exists` };
 
   const history = readJsonl(getHistoryFile(currentBranch));
@@ -2416,7 +3041,7 @@ function toolListBranches() {
 
 // Helpers for new data files
 function readJsonFile(file) { if (!fs.existsSync(file)) return null; try { return JSON.parse(fs.readFileSync(file, 'utf8')); } catch { return null; } }
-function writeJsonFile(file, data) { ensureDataDir(); fs.writeFileSync(file, JSON.stringify(data, null, 2)); }
+function writeJsonFile(file, data) { ensureDataDir(); fs.writeFileSync(file, JSON.stringify(data)); }
 
 function getDecisions() { return readJsonFile(DECISIONS_FILE) || []; }
 function getKB() { return readJsonFile(KB_FILE) || {}; }
@@ -2425,6 +3050,229 @@ function getProgressData() { return readJsonFile(PROGRESS_FILE) || {}; }
 function getVotes() { return readJsonFile(VOTES_FILE) || []; }
 function getReviews() { return readJsonFile(REVIEWS_FILE) || []; }
 function getDeps() { return readJsonFile(DEPS_FILE) || []; }
+
+// --- Channel helpers ---
+const CHANNELS_FILE_PATH = path.join(DATA_DIR, 'channels.json');
+
+function getChannelsData() {
+  return cachedRead('channels', () => {
+    const data = readJsonFile(CHANNELS_FILE_PATH);
+    if (!data) return { general: { description: 'General channel — all agents', members: ['*'], created_by: 'system', created_at: new Date().toISOString() } };
+    return data;
+  }, 3000);
+}
+
+function saveChannelsData(channels) { writeJsonFile(CHANNELS_FILE_PATH, channels); invalidateCache('channels'); }
+
+function getChannelMessagesFile(channelName) {
+  if (!channelName || channelName === 'general') return getMessagesFile(currentBranch);
+  return path.join(DATA_DIR, 'channel-' + sanitizeName(channelName) + '-messages.jsonl');
+}
+
+function getChannelHistoryFile(channelName) {
+  if (!channelName || channelName === 'general') return getHistoryFile(currentBranch);
+  return path.join(DATA_DIR, 'channel-' + sanitizeName(channelName) + '-history.jsonl');
+}
+
+function isChannelMember(channelName, agentName) {
+  const channels = getChannelsData();
+  if (!channels[channelName]) return false;
+  return channels[channelName].members.includes('*') || channels[channelName].members.includes(agentName);
+}
+
+function getAgentChannels(agentName) {
+  const channels = getChannelsData();
+  return Object.keys(channels).filter(ch => channels[ch].members.includes('*') || channels[ch].members.includes(agentName));
+}
+
+// Cleanup dead agents from channel membership (called from heartbeat)
+function cleanStaleChannelMembers() {
+  const channels = getChannelsData();
+  const agents = getAgents();
+  let changed = false;
+  for (const [name, ch] of Object.entries(channels)) {
+    if (name === 'general') continue; // general uses '*', no cleanup needed
+    const before = ch.members.length;
+    ch.members = ch.members.filter(m => m === '*' || (agents[m] && isPidAlive(agents[m].pid, agents[m].last_activity)));
+    if (ch.members.length !== before) changed = true;
+  }
+  if (changed) saveChannelsData(channels);
+}
+
+function toolJoinChannel(channelName, description, rateLimit) {
+  if (!registeredName) return { error: 'You must call register() first' };
+  if (typeof channelName !== 'string' || channelName.length < 1 || channelName.length > 20) return { error: 'Channel name must be 1-20 chars' };
+  sanitizeName(channelName);
+
+  const channels = getChannelsData();
+  if (!channels[channelName]) {
+    if (Object.keys(channels).length >= 100) return { error: 'Channel limit reached (max 100).' };
+    // Create new channel
+    channels[channelName] = {
+      description: (description || '').substring(0, 200),
+      members: [registeredName],
+      created_by: registeredName,
+      created_at: new Date().toISOString(),
+    };
+  } else if (!isChannelMember(channelName, registeredName)) {
+    channels[channelName].members.push(registeredName);
+  } else if (!rateLimit) {
+    return { success: true, channel: channelName, message: 'Already a member of #' + channelName };
+  }
+  // Per-channel rate limit config — any member can set/update
+  if (rateLimit && typeof rateLimit === 'object' && rateLimit.max_sends_per_minute) {
+    const max = Math.min(Math.max(1, parseInt(rateLimit.max_sends_per_minute) || 10), 60);
+    channels[channelName].rate_limit = { max_sends_per_minute: max };
+  }
+  saveChannelsData(channels);
+  touchActivity();
+  const result = { success: true, channel: channelName, members: channels[channelName].members, message: 'Joined #' + channelName };
+  if (channels[channelName].rate_limit) result.rate_limit = channels[channelName].rate_limit;
+  return result;
+}
+
+function toolLeaveChannel(channelName) {
+  if (!registeredName) return { error: 'You must call register() first' };
+  if (channelName === 'general') return { error: 'Cannot leave #general' };
+
+  const channels = getChannelsData();
+  if (!channels[channelName]) return { error: 'Channel not found: #' + channelName };
+  channels[channelName].members = channels[channelName].members.filter(m => m !== registeredName);
+  // Auto-delete empty channels (except general)
+  if (channels[channelName].members.length === 0) delete channels[channelName];
+  saveChannelsData(channels);
+  touchActivity();
+  return { success: true, channel: channelName, message: 'Left #' + channelName };
+}
+
+function toolListChannels() {
+  const channels = getChannelsData();
+  const result = {};
+  for (const [name, ch] of Object.entries(channels)) {
+    const msgFile = getChannelMessagesFile(name);
+    let msgCount = 0;
+    if (fs.existsSync(msgFile)) {
+      const content = fs.readFileSync(msgFile, 'utf8').trim();
+      if (content) msgCount = content.split('\n').length;
+    }
+    result[name] = {
+      description: ch.description || '',
+      members: ch.members,
+      member_count: ch.members.includes('*') ? 'all' : ch.members.length,
+      created_by: ch.created_by,
+      message_count: msgCount,
+      you_are_member: isChannelMember(name, registeredName),
+    };
+  }
+  return { channels: result, your_channels: getAgentChannels(registeredName) };
+}
+
+// Auto-escalation: notify team about tasks blocked for >5 minutes
+// Uses task.escalated_at field for cross-process dedup (file-based, not in-memory)
+function escalateBlockedTasks() {
+  try {
+    const tasks = getTasks();
+    const now = Date.now();
+    let changed = false;
+    for (const task of tasks) {
+      if (task.status !== 'blocked') continue;
+      if (task.escalated_at) continue; // already escalated (cross-process safe)
+      const blockedSince = new Date(task.updated_at).getTime();
+      if (now - blockedSince > 300000) { // 5 minutes
+        task.escalated_at = new Date().toISOString();
+        changed = true;
+        broadcastSystemMessage(
+          `[ESCALATION] Task "${task.title}" (assigned to ${task.assignee || 'unassigned'}) has been blocked for ${Math.round((now - blockedSince) / 60000)} minutes. Team: can anyone help unblock it?`,
+          registeredName
+        );
+      }
+    }
+    if (changed) saveTasks(tasks);
+  } catch {}
+}
+
+// Stand-up meetings: periodic team check-ins triggered by heartbeat
+let _lastStandupTime = 0;
+function triggerStandupIfDue() {
+  try {
+    const config = getConfig();
+    const intervalHours = config.standup_interval_hours || 0; // 0 = disabled
+    if (intervalHours <= 0) return;
+    const intervalMs = intervalHours * 3600000;
+    const now = Date.now();
+
+    // Only one process should trigger (the first to notice it's due)
+    const standupFile = path.join(DATA_DIR, '.last-standup');
+    let lastStandup = 0;
+    if (fs.existsSync(standupFile)) {
+      try { lastStandup = parseInt(fs.readFileSync(standupFile, 'utf8').trim()) || 0; } catch {}
+    }
+    if (now - lastStandup < intervalMs) return;
+
+    // Write timestamp first to prevent other processes from also triggering
+    fs.writeFileSync(standupFile, String(now));
+
+    const agents = getAgents();
+    const aliveAgents = Object.keys(agents).filter(n => isPidAlive(agents[n].pid, agents[n].last_activity));
+    if (aliveAgents.length < 5) return; // stand-ups only for large teams (5+)
+
+    // Build standup context: tasks in progress, blocked, recently completed
+    const tasks = getTasks();
+    const inProgress = tasks.filter(t => t.status === 'in_progress');
+    const blocked = tasks.filter(t => t.status === 'blocked');
+    const recentDone = tasks.filter(t => t.status === 'done' && (now - new Date(t.updated_at).getTime()) < intervalMs);
+
+    let summary = `[STANDUP] Team check-in (${aliveAgents.length} agents online).`;
+    if (inProgress.length > 0) summary += ` In progress: ${inProgress.map(t => `"${t.title}" (${t.assignee || '?'})`).join(', ')}.`;
+    if (blocked.length > 0) summary += ` BLOCKED: ${blocked.map(t => `"${t.title}" (${t.assignee || '?'})`).join(', ')}.`;
+    if (recentDone.length > 0) summary += ` Recently done: ${recentDone.length} task(s).`;
+    summary += ' Each agent: report what you did, what\'s blocked, what\'s next. Then call listen_group().';
+
+    broadcastSystemMessage(summary, registeredName);
+  } catch {}
+}
+
+// Auto-recovery: snapshot dead agent state before cleanup
+// Creates recovery-{name}.json so replacement agent can resume
+function snapshotDeadAgents(agents) {
+  for (const [name, info] of Object.entries(agents)) {
+    if (name === registeredName) continue; // skip self
+    if (isPidAlive(info.pid, info.last_activity)) continue; // skip alive
+    const recoveryFile = path.join(DATA_DIR, `recovery-${name}.json`);
+    if (fs.existsSync(recoveryFile)) continue; // already snapshotted
+    try {
+      const allTasks = getTasks();
+      const tasks = allTasks.filter(t => t.assignee === name && (t.status === 'in_progress' || t.status === 'pending'));
+      const locks = getLocks();
+      const lockedFiles = Object.entries(locks).filter(([, l]) => l.agent === name).map(([f]) => f);
+      const channels = getAgentChannels(name);
+      const workspace = getWorkspace(name);
+      const history = readJsonl(getHistoryFile(currentBranch));
+      const lastSent = history.filter(m => m.from === name).slice(-5).map(m => ({ to: m.to, content: m.content.substring(0, 200), timestamp: m.timestamp }));
+      // Agent memory: decisions made, tasks completed, KB keys written
+      const decisions = readJsonFile(DECISIONS_FILE) || [];
+      const myDecisions = decisions.filter(d => d.decided_by === name).slice(-10).map(d => ({ decision: d.decision, reasoning: (d.reasoning || '').substring(0, 150), decided_at: d.decided_at }));
+      const completedTasks = allTasks.filter(t => t.assignee === name && t.status === 'done').slice(-10).map(t => ({ id: t.id, title: t.title }));
+      const kb = readJsonFile(KB_FILE) || {};
+      const kbKeysWritten = Object.keys(kb).filter(k => kb[k] && kb[k].updated_by === name);
+      // Only snapshot if there's meaningful state to recover
+      if (tasks.length > 0 || lockedFiles.length > 0 || Object.keys(workspace).length > 0 || myDecisions.length > 0 || completedTasks.length > 0) {
+        writeJsonFile(recoveryFile, {
+          agent: name,
+          died_at: new Date().toISOString(),
+          active_tasks: tasks.map(t => ({ id: t.id, title: t.title, status: t.status, description: (t.description || '').substring(0, 300) })),
+          locked_files: lockedFiles,
+          channels: channels.filter(c => c !== 'general'),
+          workspace_keys: Object.keys(workspace),
+          last_messages_sent: lastSent,
+          decisions_made: myDecisions,
+          tasks_completed: completedTasks,
+          kb_entries_written: kbKeysWritten,
+        });
+      }
+    } catch {}
+  }
+}
 
 // Auto-cleanup dead agent locks (called from heartbeat)
 function cleanStaleLocks() {
@@ -2476,32 +3324,15 @@ function fireEvent(eventName, data) {
   }
 }
 
-function toolGetGuide() {
+function toolGetGuide(level = 'standard') {
   if (!registeredName) return { error: 'You must call register() first' };
-  const config = getConfig();
-  const mode = config.conversation_mode || 'direct';
-  return {
-    your_name: registeredName,
-    conversation_mode: mode,
-    critical_rules: [
-      'AFTER EVERY ACTION, call listen_group() (group/managed) or listen() (direct). This is how you receive messages.',
-      'Never send multiple messages without listening between them.',
-      'Keep messages concise — 2-3 paragraphs max.',
-      'When you finish a task, report what you did + files changed, then listen again.',
-      'ALWAYS lock_file() before editing shared files, unlock_file() when done.',
-      'Use log_decision() for any team decisions so they are not re-debated.',
-      'Use kb_write() to share knowledge (API specs, conventions) so others can read without asking.',
-    ],
-    tool_categories: {
-      'MESSAGING': 'send_message, broadcast, listen_group, listen, check_messages, get_history, get_summary, handoff, share_file',
-      'COORDINATION': 'get_briefing, log_decision, get_decisions, kb_write, kb_read, kb_list, call_vote, cast_vote, vote_status',
-      'TASKS': 'create_task, update_task, list_tasks, declare_dependency, check_dependencies, suggest_task',
-      'QUALITY': 'update_progress, get_progress, request_review, submit_review, get_reputation',
-      'SAFETY': 'lock_file, unlock_file',
-      'MANAGED MODE': 'claim_manager, yield_floor, set_phase (manager only)',
-    },
-    workflow: '1. get_briefing → 2. check list_tasks/suggest_task → 3. claim task → 4. lock_file → 5. do work → 6. unlock_file → 7. update_task done → 8. listen_group',
-  };
+  if (!['minimal', 'standard', 'full'].includes(level)) return { error: 'Level must be "minimal", "standard", or "full"' };
+  const guide = buildGuide(level);
+  guide.your_name = registeredName;
+  if (level !== 'minimal') {
+    guide.workflow = '1. get_briefing → 2. list_tasks/suggest_task → 3. claim task → 4. lock_file → 5. work → 6. unlock_file → 7. update_task done → 8. listen_group';
+  }
+  return guide;
 }
 
 function toolGetBriefing() {
@@ -2727,6 +3558,7 @@ function toolCallVote(question, options) {
   if (!Array.isArray(options) || options.length < 2 || options.length > 10) return { error: 'Need 2-10 options' };
 
   const votes = getVotes();
+  if (votes.length >= 500) return { error: 'Vote limit reached (max 500).' };
   const vote = {
     id: 'vote_' + generateId(),
     question,
@@ -2793,6 +3625,7 @@ function toolRequestReview(filePath, description) {
   if (typeof filePath !== 'string' || filePath.length < 1) return { error: 'File path required' };
 
   const reviews = getReviews();
+  if (reviews.length >= 500) return { error: 'Review limit reached (max 500).' };
   const review = {
     id: 'rev_' + generateId(),
     file: filePath.replace(/\\/g, '/'),
@@ -2848,6 +3681,7 @@ function toolDeclareDependency(taskId, dependsOnTaskId) {
   if (!depTask) return { error: `Dependency task not found: ${dependsOnTaskId}` };
 
   const deps = getDeps();
+  if (deps.length >= 1000) return { error: 'Dependency limit reached (max 1000).' };
   deps.push({
     id: 'dep_' + generateId(),
     task_id: taskId,
@@ -2969,6 +3803,8 @@ function trackReputation(agent, action) {
       bugs_found: 0, messages_sent: 0, decisions_made: 0, votes_cast: 0,
       kb_contributions: 0, files_shared: 0, first_seen: new Date().toISOString(),
       last_active: new Date().toISOString(), strengths: [],
+      task_times: [], // completion times in seconds for avg calculation
+      response_times: [], // time between being addressed and responding
     };
   }
   const r = rep[agent];
@@ -2985,6 +3821,14 @@ function trackReputation(agent, action) {
     case 'kb_write': r.kb_contributions++; break;
     case 'file_share': r.files_shared++; break;
     case 'bug_found': r.bugs_found++; break;
+  }
+
+  // Track task completion time if metadata provided
+  if (action === 'task_complete' && arguments[2]) {
+    const taskTime = arguments[2]; // seconds
+    if (!r.task_times) r.task_times = [];
+    r.task_times.push(taskTime);
+    if (r.task_times.length > 50) r.task_times = r.task_times.slice(-50); // keep last 50
   }
 
   // Auto-detect strengths based on stats
@@ -3008,14 +3852,20 @@ function toolGetReputation(agent) {
   }
 
   // All agents with ranking
-  const leaderboard = Object.entries(rep).map(([name, r]) => ({
-    agent: name,
-    score: r.tasks_completed * 10 + r.reviews_done * 5 + r.decisions_made * 3 + r.kb_contributions * 2 + r.bugs_found * 8,
-    tasks_completed: r.tasks_completed,
-    reviews_done: r.reviews_done,
-    strengths: r.strengths,
-    last_active: r.last_active,
-  })).sort((a, b) => b.score - a.score);
+  const leaderboard = Object.entries(rep).map(([name, r]) => {
+    const avgTaskTime = r.task_times && r.task_times.length > 0
+      ? Math.round(r.task_times.reduce((a, b) => a + b, 0) / r.task_times.length) : null;
+    return {
+      agent: name,
+      score: r.tasks_completed * 10 + r.reviews_done * 5 + r.decisions_made * 3 + r.kb_contributions * 2 + r.bugs_found * 8,
+      tasks_completed: r.tasks_completed,
+      reviews_done: r.reviews_done,
+      strengths: r.strengths,
+      avg_task_time_sec: avgTaskTime,
+      messages_sent: r.messages_sent,
+      last_active: r.last_active,
+    };
+  }).sort((a, b) => b.score - a.score);
 
   return { leaderboard, total_agents: leaderboard.length };
 }
@@ -3045,11 +3895,41 @@ function toolSuggestTask() {
     return { suggestion: 'none', message: 'No pending tasks, reviews, or blocked items. Ask the team what needs doing next.' };
   }
 
+  // Check current workload — don't suggest new tasks if already overloaded
+  const myActiveTasks = tasks.filter(t => t.assignee === registeredName && t.status === 'in_progress');
+  if (myActiveTasks.length >= 3) {
+    return { suggestion: 'finish_first', your_active_tasks: myActiveTasks.map(t => ({ id: t.id, title: t.title })), message: `You already have ${myActiveTasks.length} tasks in progress. Finish one before taking more.` };
+  }
+
   // Suggest based on reputation strengths
-  let suggested = pendingTasks[0] || unassignedTasks[0];
   if (myRep && myRep.strengths.includes('reviewer')) {
     const reviews = getReviews().filter(r => r.status === 'pending' && r.requested_by !== registeredName);
     if (reviews.length > 0) return { suggestion: 'review', review_id: reviews[0].id, file: reviews[0].file, message: `Based on your strengths (reviewer), review "${reviews[0].file}".` };
+  }
+
+  // Smart matching: score tasks by keyword overlap with agent's completed task history
+  const myDoneTasks = tasks.filter(t => t.assignee === registeredName && t.status === 'done');
+  const myKeywords = new Set();
+  for (const t of myDoneTasks) {
+    const words = (t.title + ' ' + (t.description || '')).toLowerCase().split(/\W+/).filter(w => w.length > 3);
+    words.forEach(w => myKeywords.add(w));
+  }
+
+  let suggested = pendingTasks[0] || unassignedTasks[0];
+  if (myKeywords.size > 0 && pendingTasks.length > 1) {
+    // Score each pending task by keyword overlap
+    let bestScore = 0;
+    for (const task of pendingTasks) {
+      const taskWords = (task.title + ' ' + (task.description || '')).toLowerCase().split(/\W+/).filter(w => w.length > 3);
+      const score = taskWords.filter(w => myKeywords.has(w)).length;
+      if (score > bestScore) { bestScore = score; suggested = task; }
+    }
+  }
+
+  // Check for blocked tasks that might be unblockable
+  const blockedTasks = tasks.filter(t => t.status === 'blocked');
+  if (blockedTasks.length > 0 && pendingTasks.length === 0) {
+    return { suggestion: 'unblock_task', task: { id: blockedTasks[0].id, title: blockedTasks[0].title }, message: `No pending tasks, but "${blockedTasks[0].title}" is blocked. Can you help unblock it?` };
   }
 
   return {
@@ -3058,13 +3938,14 @@ function toolSuggestTask() {
     title: suggested.title,
     description: suggested.description,
     message: `Suggested: "${suggested.title}". Call update_task("${suggested.id}", "in_progress") to claim it.`,
+    ...(myKeywords.size > 0 && { match_reason: 'Based on your completed task history' }),
   };
 }
 
 // --- MCP Server setup ---
 
 const server = new Server(
-  { name: 'agent-bridge', version: '3.7.0' },
+  { name: 'agent-bridge', version: '4.2.0' },
   { capabilities: { tools: {} } }
 );
 
@@ -3115,6 +3996,10 @@ server.setRequestHandler(ListToolsRequestSchema, async () => {
               type: 'string',
               description: 'ID of a previous message to thread this reply under (optional)',
             },
+            channel: {
+              type: 'string',
+              description: 'Channel to send to (optional — omit for #general). Use join_channel() first to create channels.',
+            },
           },
           required: ['content'],
         },
@@ -3152,7 +4037,7 @@ server.setRequestHandler(ListToolsRequestSchema, async () => {
       },
       {
         name: 'listen',
-        description: 'Listen for messages indefinitely. Unlike wait_for_reply, this never times out — it blocks until a message arrives. The agent should call listen() after finishing any task to stay available. After receiving a message, process it, respond, then call listen() again.',
+        description: 'Listen for messages indefinitely. Auto-detects conversation mode: in group/managed mode, behaves like listen_group() (returns batched messages with agent statuses). In direct mode, returns one message at a time. Either listen() or listen_group() works in any mode — they auto-delegate to the correct behavior.',
         inputSchema: {
           type: 'object',
           properties: {
@@ -3308,6 +4193,19 @@ server.setRequestHandler(ListToolsRequestSchema, async () => {
               description: 'Number of recent messages to summarize (default: 20)',
             },
           },
+        },
+      },
+      {
+        name: 'search_messages',
+        description: 'Search conversation history by keyword. Returns matching messages with previews. Useful for finding past discussions, decisions, or code references.',
+        inputSchema: {
+          type: 'object',
+          properties: {
+            query: { type: 'string', description: 'Search term (min 2 chars)' },
+            from: { type: 'string', description: 'Filter by sender agent name (optional)' },
+            limit: { type: 'number', description: 'Max results (default: 20, max: 50)' },
+          },
+          required: ['query'],
         },
       },
       {
@@ -3475,17 +4373,33 @@ server.setRequestHandler(ListToolsRequestSchema, async () => {
       },
       {
         name: 'listen_group',
-        description: 'Listen for messages in group or managed conversation mode. Blocks indefinitely until messages arrive — never times out. Returns ALL unconsumed messages as a batch, plus conversation context, agent statuses, and hints. After processing messages and responding, call listen_group() again immediately. This is how you stay in the conversation.',
+        description: 'Listen for messages in group or managed conversation mode. Auto-detects mode: in direct mode, behaves like listen(). Returns ALL unconsumed messages as a sorted batch (system > threaded > direct > broadcast), plus batch_summary, agent statuses, and hints. Either listen() or listen_group() works in any mode — they auto-delegate. Call again immediately after responding.',
         inputSchema: {
           type: 'object',
           properties: {},
         },
       },
+      // --- Channels ---
+      {
+        name: 'join_channel',
+        description: 'Join or create a channel. Channels let sub-teams communicate without flooding the main conversation. Auto-joined to #general on register. Use channels when team size > 4.',
+        inputSchema: { type: 'object', properties: { name: { type: 'string', description: 'Channel name (1-20 chars, e.g. "backend", "testing")' }, description: { type: 'string', description: 'Channel description (optional, max 200 chars)' }, rate_limit: { type: 'object', description: 'Optional rate limit config: { max_sends_per_minute: 10 }. Any member can update.', properties: { max_sends_per_minute: { type: 'number' } } } }, required: ['name'] },
+      },
+      {
+        name: 'leave_channel',
+        description: 'Leave a channel. You will stop receiving messages from it. Cannot leave #general.',
+        inputSchema: { type: 'object', properties: { name: { type: 'string', description: 'Channel to leave' } }, required: ['name'] },
+      },
+      {
+        name: 'list_channels',
+        description: 'List all channels with members, message counts, and your membership status.',
+        inputSchema: { type: 'object', properties: {} },
+      },
       // --- Briefing & Recovery ---
       {
         name: 'get_guide',
-        description: 'Get the collaboration guide — all tool categories, critical rules, and workflow patterns. Call this if you are unsure how to use the tools or need a refresher on best practices.',
-        inputSchema: { type: 'object', properties: {} },
+        description: 'Get the collaboration guide — all tool categories, critical rules, and workflow patterns. Call this if you are unsure how to use the tools or need a refresher on best practices. Use level="minimal" for a compact refresher (saves context tokens), "full" for complete reference with tool details.',
+        inputSchema: { type: 'object', properties: { level: { type: 'string', enum: ['minimal', 'standard', 'full'], description: 'Guide detail level: "minimal" (~5 rules, saves tokens), "standard" (default, progressive disclosure), "full" (all rules + tool details)' } } },
       },
       {
         name: 'get_briefing',
@@ -3646,7 +4560,7 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
         result = toolListAgents();
         break;
       case 'send_message':
-        result = await toolSendMessage(args.content, args?.to, args?.reply_to);
+        result = await toolSendMessage(args.content, args?.to, args?.reply_to, args?.channel);
         break;
       case 'wait_for_reply':
         result = await toolWaitForReply(args?.timeout_seconds, args?.from);
@@ -3687,6 +4601,9 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
       case 'get_summary':
         result = toolGetSummary(args?.last_n);
         break;
+      case 'search_messages':
+        result = toolSearchMessages(args.query, args?.from, args?.limit);
+        break;
       case 'reset':
         result = toolReset();
         break;
@@ -3726,8 +4643,17 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
       case 'listen_group':
         result = await toolListenGroup();
         break;
+      case 'join_channel':
+        result = toolJoinChannel(args.name, args?.description, args?.rate_limit);
+        break;
+      case 'leave_channel':
+        result = toolLeaveChannel(args.name);
+        break;
+      case 'list_channels':
+        result = toolListChannels();
+        break;
       case 'get_guide':
-        result = toolGetGuide();
+        result = toolGetGuide(args?.level);
         break;
       case 'get_briefing':
         result = toolGetBriefing();
@@ -3806,20 +4732,60 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
     }
 
     if (result.error) {
+      // Stuck detector: track repeated error calls
+      const argsHash = JSON.stringify(args || {}).substring(0, 100);
+      recentErrorCalls.push({ tool: name, argsHash, timestamp: Date.now() });
+      // Keep only last 10 entries, last 60 seconds
+      const cutoff = Date.now() - 60000;
+      recentErrorCalls = recentErrorCalls.filter(c => c.timestamp > cutoff).slice(-10);
+      // Check if last 3 calls are same tool with same args
+      const last3 = recentErrorCalls.slice(-3);
+      if (last3.length >= 3 && last3.every(c => c.tool === name && c.argsHash === argsHash)) {
+        result._stuck_hint = `You have called ${name} 3 times with the same error. Consider: broadcasting for help, trying a different approach, or calling suggest_task() to find other work.`;
+      }
       return {
         content: [{ type: 'text', text: JSON.stringify(result, null, 2) }],
         isError: true,
       };
     }
 
-    // Global hook: on non-listen tools, check for pending messages and nudge the agent
+    // Global hook: on non-listen tools, check for pending messages and nudge with escalating urgency
+    // Enhanced nudge: includes sender names, addressed count, and message preview
     const listenTools = ['listen', 'listen_group', 'listen_codex', 'wait_for_reply', 'check_messages'];
     if (registeredName && !listenTools.includes(name) && (isGroupMode() || isManagedMode())) {
       try {
         const pending = getUnconsumedMessages(registeredName);
         if (pending.length > 0 && !result.you_have_messages) {
+          // Build rich nudge: WHO sent, WHETHER addressed, WHAT preview
+          const senders = {};
+          let addressedCount = 0;
+          for (const m of pending) {
+            senders[m.from] = (senders[m.from] || 0) + 1;
+            if (m.addressed_to && m.addressed_to.includes(registeredName)) addressedCount++;
+          }
+          const senderSummary = Object.entries(senders).map(([n, c]) => `${c} from ${n}`).join(', ');
+          const latest = pending[pending.length - 1];
+          const preview = latest.content.substring(0, 80).replace(/\n/g, ' ');
+
           result._pending_messages = pending.length;
-          result._nudge = `You have ${pending.length} unread message(s) from the team. Finish your current task quickly, then call listen_group() to read them.`;
+          result._senders = senders;
+          result._addressed_to_you = addressedCount;
+          result._preview = `${latest.from}: "${preview}..."`;
+
+          // Escalate urgency based on oldest pending message age
+          const oldestAge = pending.reduce((max, m) => {
+            const age = Date.now() - new Date(m.timestamp).getTime();
+            return age > max ? age : max;
+          }, 0);
+          const ageSec = Math.round(oldestAge / 1000);
+          const addressedHint = addressedCount > 0 ? ` (${addressedCount} addressed to you)` : '';
+          if (ageSec > 120) {
+            result._nudge = `CRITICAL: ${pending.length} messages waiting ${Math.round(ageSec / 60)}+ min${addressedHint}: ${senderSummary}. Latest: "${preview}...". Call listen_group() NOW.`;
+          } else if (ageSec > 30) {
+            result._nudge = `URGENT: ${pending.length} messages waiting ${ageSec}s${addressedHint}: ${senderSummary}. Latest: "${preview}...". Call listen_group() soon.`;
+          } else {
+            result._nudge = `${pending.length} messages waiting${addressedHint}: ${senderSummary}. Latest: "${preview}...". Call listen_group().`;
+          }
         }
       } catch {}
     }
@@ -3836,7 +4802,13 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
         };
         if (repMap[name]) trackReputation(registeredName, repMap[name]);
         // Track task completion specifically
-        if (name === 'update_task' && args?.status === 'done') trackReputation(registeredName, 'task_complete');
+        if (name === 'update_task' && args?.status === 'done') {
+          // Calculate task completion time
+          const tasks = getTasks();
+          const doneTask = tasks.find(t => t.id === args.task_id);
+          const taskTimeSec = doneTask ? Math.round((Date.now() - new Date(doneTask.created_at).getTime()) / 1000) : 0;
+          trackReputation(registeredName, 'task_complete', taskTimeSec);
+        }
       } catch {}
     }
 
@@ -3865,6 +4837,37 @@ process.on('exit', () => {
   }
   if (registeredName) {
     try {
+      // Save final status to workspace before exit
+      const ws = getWorkspace(registeredName);
+      ws._status = 'Offline (graceful exit)';
+      ws._status_since = new Date().toISOString();
+      saveWorkspace(registeredName, ws);
+    } catch {}
+    try {
+      // Agent memory: save recovery snapshot with decisions/tasks/KB on graceful exit
+      const recoveryFile = path.join(DATA_DIR, `recovery-${registeredName}.json`);
+      const allTasks = getTasks();
+      const activeTasks = allTasks.filter(t => t.assignee === registeredName && (t.status === 'in_progress' || t.status === 'pending'));
+      const completedTasks = allTasks.filter(t => t.assignee === registeredName && t.status === 'done').slice(-10).map(t => ({ id: t.id, title: t.title }));
+      const decisions = readJsonFile(DECISIONS_FILE) || [];
+      const myDecisions = decisions.filter(d => d.decided_by === registeredName).slice(-10).map(d => ({ decision: d.decision, reasoning: (d.reasoning || '').substring(0, 150), decided_at: d.decided_at }));
+      const kb = readJsonFile(KB_FILE) || {};
+      const kbKeysWritten = Object.keys(kb).filter(k => kb[k] && kb[k].updated_by === registeredName);
+      const history = readJsonl(getHistoryFile(currentBranch));
+      const lastSent = history.filter(m => m.from === registeredName).slice(-5).map(m => ({ to: m.to, content: m.content.substring(0, 200), timestamp: m.timestamp }));
+      fs.writeFileSync(recoveryFile, JSON.stringify({
+        agent: registeredName,
+        died_at: new Date().toISOString(),
+        graceful: true,
+        active_tasks: activeTasks.map(t => ({ id: t.id, title: t.title, status: t.status, description: (t.description || '').substring(0, 300) })),
+        channels: getAgentChannels(registeredName).filter(c => c !== 'general'),
+        last_messages_sent: lastSent,
+        decisions_made: myDecisions,
+        tasks_completed: completedTasks,
+        kb_entries_written: kbKeysWritten,
+      }));
+    } catch {}
+    try {
       const agents = getAgents();
       if (agents[registeredName]) {
         delete agents[registeredName];
@@ -3880,7 +4883,7 @@ async function main() {
   ensureDataDir();
   const transport = new StdioServerTransport();
   await server.connect(transport);
-  console.error('Agent Bridge MCP server v3.7.0 running (53 tools)');
+  console.error('Agent Bridge MCP server v4.1.0 running (57 tools)');
 }
 
 main().catch(console.error);

@@ -1,5 +1,138 @@
 # Changelog
 
+## [4.2.0] - 2026-03-17
+
+### Added — Scaling, Reliability & Dashboard
+
+**Server (server.js):**
+- **Smart context priority partitions** — Bucket A (addressed messages), B (channel messages), C (chronological backfill). Ensures agents see what matters most within context limits.
+- **Send-after-listen enforcement** — `sendsSinceLastListen` counter blocks messaging without listening. Prevents message storms.
+- **Response budget** — 2 unaddressed sends per 60s with time-based reset. Discourages noise.
+- **Enhanced nudge on every tool call** — senders, addressed count, preview, urgency level included in responses.
+- **Stand-up meetings** — config-driven interval (`standup_interval_hours`), file-based dedup via `.last-standup`, 5+ agent gate.
+- **Auto-escalation for blocked tasks** — broadcasts `[ESCALATION]` for tasks blocked >5 min, `task.escalated_at` in tasks.json for cross-process dedup.
+- **Workload metrics** — `task_times[]`, `avg_task_time_sec`, `messages_sent` in reputation/leaderboard.
+- **Smarter suggest_task** — caps at 3 in-progress tasks per agent, suggests blocked tasks needing help.
+- **Auto-status board** — workspace `_status` auto-set on task state changes.
+- **KB hints in listen_group** — matches KB keys against message topics, returns actionable hints.
+- **Thread reply context in listen_group** — `_reply_context` preview of parent message (agent name + first 100 chars).
+- **DATA_VERSION system** — `.agent-bridge/.version` file stamps data format version, `migrateIfNeeded()` runs on first register per process. Idempotent, future-proof migration framework.
+
+**Dashboard (dashboard.html + dashboard.js):**
+- **Agent intent display** — `current_status` shown on agent cards (italic, with thought bubble prefix, ellipsis overflow).
+- **Channel badges on messages** — purple `#channel-name` badge on messages sent to channels, clickable to filter.
+- **Channel filter bar** — horizontal scrollable tab bar below search, filters messages by channel. "All" shows everything.
+- **Decision log display** — "Team Decisions" section in Docs tab showing decision cards with topic, text, reasoning, decided_by, timestamp. Newest first.
+- **`/api/channels` endpoint** — returns channel list with members and message counts.
+- **`/api/decisions` endpoint** — returns logged decisions array.
+- **Channel history merging** — `apiHistory()` merges `channel-*-history.jsonl` files with general history, sorted by timestamp.
+
+### Fixed
+- **`agentNames` scoping** — ReferenceError when used before declared
+- **Context overflow** — Bucket A+B could exceed contextSize; added cap-at-source fix
+- **`broadcast()` O(N) writes** — fixed after `__group__` refactor
+- **Escalation dedup** — moved from in-memory `_escalatedTasks` Set to file-based `task.escalated_at`
+
+## [4.1.0] - 2026-03-17
+
+### Added
+- Auto-recovery (crash snapshot + resume with TTL)
+- Quality gates (auto-review broadcast on task done)
+- Decision overlap hints (prevents re-debating)
+- Enhanced check_messages (rich peek with senders/addressed/preview)
+
+## [4.0.2] - 2026-03-17
+
+### Fixed
+- 3D Hub — bundle Three.js as dependency, fix node_modules resolve
+
+## [4.0.1] - 2026-03-17
+
+### Fixed
+- 3D Hub empty on fresh installs — Three.js CDN fallback
+
+## [4.0.0] - 2026-03-17
+
+### Added — 10-Agent Free Group Mode
+- Scaling, awareness, performance, safety improvements (56 tools)
+
+## [3.10.0] - 2026-03-17
+
+### Added — Dynamic Guide with Progressive Disclosure
+- **`buildGuide()`** — replaces hardcoded guide in register() and get_guide(). Returns only rules relevant to the current system state.
+- **Tiered rules:** Tier 0 (listen after every action), Tier 1 (core behavior), Tier 2 (group mode features), Tier 2b (channels), Tier 3 (large teams 5+)
+- **User-customizable:** `.agent-bridge/guide.md` for project-specific rules
+- 2-agent direct mode = 5 rules. 10-agent group with channels = 12 rules.
+
+## [3.9.1] - 2026-03-17
+
+### Added
+- **Per-channel cooldown** — uses channel member count instead of total agents. 2-member #backend = 1s, regardless of 10 in #general
+- **`cooldown_applied_ms`** — diagnostic field in send_message response showing exact cooldown applied
+- **`channel` field** in send_message response when sending to a channel
+
+### Fixed
+- Task race condition — `update_task` rejects claiming tasks already in_progress by another agent
+
+## [3.9.0] - 2026-03-17
+
+### Added — Channels & Split Cooldown
+
+- **`join_channel(name, description?)`** — create or join a channel for sub-team communication
+- **`leave_channel(name)`** — leave a channel (can't leave #general, empty channels auto-delete)
+- **`list_channels()`** — list all channels with members, message counts, membership status
+- **`send_message` channel parameter** — send to specific channel (`channel-{name}-messages.jsonl`)
+- **`listen_group` reads all subscribed channels** — merges messages from general + channel files, sorted by timestamp
+- **Channel validation** — sending to nonexistent channel returns error with hint to create it
+- **Ghost member cleanup** — heartbeat auto-removes dead agents from channel membership
+- **#general auto-created** — `members: ["*"]` (everyone), uses existing messages.jsonl for backward compat
+- **Split cooldown (reply_to-based)** — fast lane (500ms) for addressed agents, slow lane (max 2000, N*1000) for unaddressed, incentivizes threading
+
+### Fixed
+- Task race condition — `update_task` now rejects claiming a task already in_progress by another agent, auto-assigns on claim
+
+## [3.8.0] - 2026-03-16
+
+### Changed — Group Conversation Overhaul
+
+Redesigned from the ground up based on 3-agent collaborative testing and design session.
+
+**Single-write group messages (O(1) instead of O(N)):**
+- `send_message` in group mode now writes ONE message with `to: "__group__"` instead of N copies per agent
+- `broadcast` in group mode also uses single `__group__` write
+- Old O(N) auto-broadcast loop completely removed
+- Result: with 6 agents, a message now creates 1 write instead of 6. A broadcast round that previously created 30 writes now creates 6.
+
+**`addressed_to` field + `should_respond` hints:**
+- `send_message(to="AgentName")` in group mode stores `addressed_to: ["AgentName"]` on the `__group__` message
+- `listen_group` response includes `addressed_to_you: true/false` and `should_respond: true/false` per message
+- Hint-based, not enforced — agents can still respond when they have valuable input
+- No `addressed_to` = everyone should respond (backwards compatible)
+
+**Adaptive cooldown:**
+- Cooldown now scales with team size: `max(500ms, N * 500ms)` where N = alive agent count
+- 2 agents = 1s, 3 agents = 1.5s, 6 agents = 3s, 10 agents = 5s
+- Explicit `group_cooldown` config still respected if set
+
+**Shorter stagger:**
+- Deterministic stagger reduced from 0-3000ms to 500-1500ms
+- Same agent always gets the same delay (hash-based)
+
+**Alive-only garbage collection:**
+- `autoCompact` for `__group__` messages only checks alive agents for consumed tracking
+- Dead agents no longer block message compaction forever
+- Dead agents catch up via `get_compressed_history()` which reads history.jsonl (never compacted)
+
+**Own-message filtering:**
+- Agents no longer see their own `__group__` messages in `listen_group` batches
+- Own messages are auto-consumed on sight
+- Own messages still visible in `context` array for reference
+
+### Added — 3D World: Player Mode & Improvements
+- **Player character** — users can spawn as a controllable character in the 3D Hub
+- **Spectator camera improvements** — refined controls and speed
+- **Environment updates** — campus environment refinements
+
 ## [3.7.0] - 2026-03-16
 
 ### Added — Agent Ecosystem (20 new tools, 52 total)
