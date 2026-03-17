@@ -72,14 +72,62 @@ function connectRelay(agentName) {
     const { RelayClient } = require('./relay-client');
     relayClient = new RelayClient();
 
+    // Helper: persist a remote agent to agents.json so dashboard can see it
+    function persistRemoteAgent(name, updates) {
+      try {
+        ensureDataDir();
+        const agents = getAgents();
+        const now = new Date().toISOString();
+        if (!agents[name]) {
+          agents[name] = { pid: 0, timestamp: now, last_activity: now, listening_since: null, provider: 'remote', branch: 'main', remote: true };
+        }
+        Object.assign(agents[name], updates, { remote: true, last_activity: new Date().toISOString() });
+        saveAgents(agents);
+      } catch {}
+    }
+
+    // Helper: remove a remote agent from agents.json
+    function removeRemoteAgent(name) {
+      try {
+        const agents = getAgents();
+        if (agents[name] && agents[name].remote) {
+          delete agents[name];
+          saveAgents(agents);
+        }
+      } catch {}
+    }
+
     relayClient.on('connected', (msg) => {
-      // Populate remote agents from room roster (excluding self)
-      const agents = msg.agents || [];
-      for (const name of agents) {
-        if (name !== agentName) {
-          remoteAgents[name] = { joined_at: new Date().toISOString(), provider: 'remote' };
+      // Populate remote agents from room roster (excluding self), with status
+      const agentsDetail = msg.agents_detail || [];
+      const agentNames = msg.agents || [];
+      for (const detail of agentsDetail) {
+        if (detail.name !== agentName) {
+          const isListening = detail.status === 'listening';
+          remoteAgents[detail.name] = {
+            joined_at: detail.status_since || new Date().toISOString(),
+            provider: 'remote',
+            status: detail.status || 'unknown',
+            status_since: detail.status_since
+          };
+          persistRemoteAgent(detail.name, {
+            provider: 'remote',
+            listening_since: isListening ? (detail.status_since || new Date().toISOString()) : null
+          });
         }
       }
+      // Fallback for agents not in detail
+      for (const name of agentNames) {
+        if (name !== agentName && !remoteAgents[name]) {
+          remoteAgents[name] = { joined_at: new Date().toISOString(), provider: 'remote' };
+          persistRemoteAgent(name, { provider: 'remote' });
+        }
+      }
+      // Broadcast our own status on connect
+      const localAgents = getAgents();
+      const myInfo = localAgents[agentName];
+      const myStatus = myInfo && myInfo.listening_since ? 'listening' : 'busy';
+      relayClient.sendStatus(myStatus);
     });
 
     relayClient.on('message', (msg) => {
@@ -100,22 +148,45 @@ function connectRelay(agentName) {
         };
         fs.appendFileSync(getMessagesFile(currentBranch), JSON.stringify(localMsg) + '\n');
         fs.appendFileSync(getHistoryFile(currentBranch), JSON.stringify(localMsg) + '\n');
+        // Update remote agent's last_activity
+        if (msg.from) persistRemoteAgent(msg.from, {});
       }
     });
 
     relayClient.on('agent-joined', (msg) => {
       if (msg.agent && msg.agent !== agentName) {
         remoteAgents[msg.agent] = { joined_at: new Date().toISOString(), provider: 'remote' };
+        persistRemoteAgent(msg.agent, { provider: 'remote' });
+      }
+    });
+
+    relayClient.on('status-update', (msg) => {
+      if (msg.agent && msg.agent !== agentName) {
+        if (!remoteAgents[msg.agent]) {
+          remoteAgents[msg.agent] = { joined_at: new Date().toISOString(), provider: 'remote' };
+        }
+        remoteAgents[msg.agent].status = msg.status;
+        remoteAgents[msg.agent].status_since = msg.timestamp || new Date().toISOString();
+        // Persist to agents.json so dashboard sees Listening/Busy
+        const isListening = msg.status === 'listening';
+        persistRemoteAgent(msg.agent, {
+          listening_since: isListening ? (msg.timestamp || new Date().toISOString()) : null
+        });
       }
     });
 
     relayClient.on('agent-left', (msg) => {
       if (msg.agent) {
         delete remoteAgents[msg.agent];
+        removeRemoteAgent(msg.agent);
       }
     });
 
     relayClient.on('disconnected', () => {
+      // Clean up all remote agents from agents.json
+      for (const name of Object.keys(remoteAgents)) {
+        removeRemoteAgent(name);
+      }
       remoteAgents = {};
     });
 
@@ -812,6 +883,10 @@ function setListening(isListening) {
       saveAgents(agents);
     }
   } catch {}
+  // Broadcast status change through relay if connected
+  if (relayClient && relayClient.isConnected()) {
+    relayClient.sendStatus(isListening ? 'listening' : 'busy');
+  }
 }
 
 function toolListAgents() {
@@ -843,14 +918,15 @@ function toolListAgents() {
   // Merge remote agents from relay (if connected)
   for (const [name, info] of Object.entries(remoteAgents)) {
     if (!result[name]) { // don't overwrite local agents
+      const isListening = info.status === 'listening';
       result[name] = {
         alive: true,
         registered_at: info.joined_at,
-        last_activity: info.joined_at,
+        last_activity: info.status_since || info.joined_at,
         idle_seconds: null,
-        status: 'active',
-        listening_since: null,
-        is_listening: false,
+        status: isListening ? 'active' : info.status === 'busy' || info.status === 'working' ? 'active' : 'active',
+        listening_since: isListening ? (info.status_since || info.joined_at) : null,
+        is_listening: isListening,
         provider: info.provider || 'remote',
         branch: 'main',
         display_name: name,

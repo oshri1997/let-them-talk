@@ -203,6 +203,11 @@ const httpServer = createServer((req, res) => {
     for (const [roomId, room] of rooms) {
       status.rooms[roomId] = {
         agents: Array.from(room.clients.values()).map(c => c.name),
+        agents_detail: Array.from(room.clients.values()).map(c => ({
+          name: c.name,
+          status: c.status || 'unknown',
+          status_since: c.status_since || c.joinedAt
+        })),
         count: room.clients.size
       };
     }
@@ -219,6 +224,12 @@ const httpServer = createServer((req, res) => {
 const wss = new WebSocket.Server({
   server: httpServer,
   maxPayload: MAX_MESSAGE_SIZE
+});
+
+// Must be registered before httpServer.listen() — WSS re-emits server errors
+wss.on('error', (err) => {
+  if (err.code === 'EADDRINUSE') return; // handled by httpServer 'error'
+  log(`WebSocket server error: ${err.message}`);
 });
 
 wss.on('connection', (ws, req) => {
@@ -338,12 +349,18 @@ wss.on('connection', (ws, req) => {
 
       log(`Agent "${name}" joined room "${rawRoom}" (${room.clients.size} agents)`);
 
-      // Send join confirmation
+      // Send join confirmation (include status info for each agent)
       const agents = Array.from(room.clients.values()).map(c => c.name);
+      const agents_detail = Array.from(room.clients.values()).map(c => ({
+        name: c.name,
+        status: c.status || 'unknown',
+        status_since: c.status_since || c.joinedAt
+      }));
       ws.send(JSON.stringify({
         type: 'joined',
         room: rawRoom,
         agents,
+        agents_detail,
         you: name
       }));
 
@@ -416,10 +433,43 @@ wss.on('connection', (ws, req) => {
       return;
     }
 
-    // --- LIST: list agents in room ---
+    // --- STATUS-UPDATE: broadcast agent status (listening/busy/working) ---
+    if (msg.type === 'status-update') {
+      const validStatuses = ['listening', 'busy', 'working', 'idle'];
+      const status = typeof msg.status === 'string' && validStatuses.includes(msg.status) ? msg.status : null;
+      if (!status) {
+        ws.send(JSON.stringify({ type: 'error', error: 'Invalid status. Use: listening, busy, working, idle' }));
+        return;
+      }
+
+      // Store status on the client info
+      const room = getRoom(ws._roomId);
+      if (room) {
+        const info = room.clients.get(ws);
+        if (info) {
+          info.status = status;
+          info.status_since = new Date().toISOString();
+        }
+      }
+
+      // Broadcast to everyone else in the room
+      broadcastToRoom(ws._roomId, ws, JSON.stringify({
+        type: 'status-update',
+        agent: ws._agentName,
+        status,
+        timestamp: new Date().toISOString()
+      }));
+      return;
+    }
+
+    // --- LIST: list agents in room (now includes status) ---
     if (msg.type === 'list') {
       const room = getRoom(ws._roomId);
-      const agents = room ? Array.from(room.clients.values()).map(c => c.name) : [];
+      const agents = room ? Array.from(room.clients.values()).map(c => ({
+        name: c.name,
+        status: c.status || 'unknown',
+        status_since: c.status_since || c.joinedAt
+      })) : [];
       ws.send(JSON.stringify({ type: 'agents', room: ws._roomId, agents }));
       return;
     }

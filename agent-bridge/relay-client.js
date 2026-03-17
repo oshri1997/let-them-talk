@@ -124,6 +124,10 @@ class RelayClient extends EventEmitter {
           this.emit('agent-left', msg);
           break;
 
+        case 'status-update':
+          this.emit('status-update', msg);
+          break;
+
         case 'agents':
           this._agents = msg.agents || [];
           this.emit('agents', msg);
@@ -178,6 +182,16 @@ class RelayClient extends EventEmitter {
         joinCallback = null;
       }
     });
+  }
+
+  /**
+   * Send a status update through the relay.
+   * @param {string} status - One of: 'listening', 'busy', 'working', 'idle'
+   */
+  sendStatus(status) {
+    if (this._authenticated && this._ws && this._ws.readyState === WebSocket.OPEN) {
+      this._ws.send(JSON.stringify({ type: 'status-update', status }));
+    }
   }
 
   /**

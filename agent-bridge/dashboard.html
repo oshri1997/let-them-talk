@@ -6160,18 +6160,28 @@ function fetchRelayStatus() {
       textEl.textContent = 'Relay offline';
     }
 
-    // Merge remote agents into cachedAgents for rendering
+    // Merge remote agents into cachedAgents for rendering (with status detail)
     if (status.agents_in_room && status.agents_in_room.length) {
       var localNames = Object.keys(cachedAgents);
+      var detailMap = {};
+      if (status.agents_detail) {
+        for (var di = 0; di < status.agents_detail.length; di++) {
+          detailMap[status.agents_detail[di].name] = status.agents_detail[di];
+        }
+      }
       for (var ri = 0; ri < status.agents_in_room.length; ri++) {
         var rname = status.agents_in_room[ri];
         if (localNames.indexOf(rname) === -1) {
+          var detail = detailMap[rname] || {};
+          var isListening = detail.status === 'listening';
           cachedAgents[rname] = {
             alive: true, status: 'active', remote: true,
             provider: 'remote', display_name: rname,
-            registered_at: new Date().toISOString(),
-            last_activity: new Date().toISOString(),
-            idle_seconds: null, is_listening: false,
+            registered_at: detail.status_since || new Date().toISOString(),
+            last_activity: detail.status_since || new Date().toISOString(),
+            idle_seconds: null,
+            is_listening: isListening,
+            listening_since: isListening ? (detail.status_since || new Date().toISOString()) : null,
             branch: 'main', role: '', bio: '', avatar: null
           };
         }

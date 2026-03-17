@@ -214,7 +214,11 @@ function apiAgents(query) {
   }
 
   for (const [name, info] of Object.entries(agents)) {
-    const alive = isPidAlive(info.pid, info.last_activity);
+    // Hide the dashboard bridge agent
+    if (name === '_dash_bridge') continue;
+
+    const isRemote = !!info.remote;
+    const alive = isRemote ? true : isPidAlive(info.pid, info.last_activity);
     const lastActivity = info.last_activity || info.timestamp;
     const idleSeconds = Math.floor((Date.now() - new Date(lastActivity).getTime()) / 1000);
     const profile = profiles[name] || {};
@@ -227,7 +231,7 @@ function apiAgents(query) {
       idle_seconds: alive ? idleSeconds : null,
       status: !alive ? 'dead' : idleSeconds > 60 ? 'sleeping' : 'active',
       listening_since: info.listening_since || null,
-      is_listening: !!(info.listening_since && alive),
+      is_listening: isRemote ? !!(info.listening_since) : !!(info.listening_since && alive),
       provider: info.provider || 'unknown',
       branch: info.branch || 'main',
       display_name: profile.display_name || name,
@@ -235,6 +239,7 @@ function apiAgents(query) {
       role: profile.role || '',
       bio: profile.bio || '',
       appearance: profile.appearance || {},
+      remote: isRemote,
     };
   }
   return result;
@@ -1843,6 +1848,7 @@ const server = http.createServer(async (req, res) => {
                   if (status.rooms && status.rooms[result.room]) {
                     result.remote_agents = status.rooms[result.room].count || 0;
                     result.agents_in_room = status.rooms[result.room].agents || [];
+                    result.agents_detail = status.rooms[result.room].agents_detail || [];
                   }
                 } catch {}
                 resolve();
@@ -2040,6 +2046,118 @@ function startFileWatcher() {
 }
 
 startFileWatcher();
+
+// --- Relay Bridge: sync relay messages to local files for dashboard visibility ---
+function startRelayBridge() {
+  const relayConfigFile = path.join(resolveDataDir(), 'relay-config.json');
+  let config = null;
+  if (process.env.RELAY_URL) {
+    config = { url: process.env.RELAY_URL, room: process.env.RELAY_ROOM || 'default', token: process.env.RELAY_TOKEN || '' };
+  } else if (fs.existsSync(relayConfigFile)) {
+    try { config = JSON.parse(fs.readFileSync(relayConfigFile, 'utf8')); } catch {}
+  }
+  if (!config || !config.url) return;
+
+  let RelayClient;
+  try { RelayClient = require('./relay-client').RelayClient; } catch { return; }
+
+  const client = new RelayClient();
+  const bridgeName = '_dash_bridge';
+
+  client.on('message', (msg) => {
+    if (!msg || !msg.content) return;
+    console.log('  Relay bridge: message from ' + msg.from + ' -> ' + (msg.to || 'all'));
+    const dataDir = resolveDataDir();
+    const messagesFile = path.join(dataDir, 'messages.jsonl');
+    const historyFile = path.join(dataDir, 'history.jsonl');
+    if (!fs.existsSync(dataDir)) fs.mkdirSync(dataDir, { recursive: true });
+
+    // Check if message already exists (avoid duplicates from MCP server also writing)
+    if (fs.existsSync(historyFile)) {
+      const content = fs.readFileSync(historyFile, 'utf8');
+      if (msg.id && content.includes(msg.id)) return;
+    }
+
+    const localMsg = {
+      id: msg.id || Date.now().toString(36) + Math.random().toString(36).slice(2, 8),
+      from: msg.from,
+      to: msg.to || 'all',
+      content: msg.content,
+      timestamp: msg.timestamp || new Date().toISOString(),
+      remote: true,
+    };
+    fs.appendFileSync(messagesFile, JSON.stringify(localMsg) + '\n');
+    fs.appendFileSync(historyFile, JSON.stringify(localMsg) + '\n');
+
+    // Update remote agent's last_activity so dashboard shows them as active
+    updateRemoteAgent(msg.from);
+  });
+
+  function updateRemoteAgent(name) {
+    if (!name || name === bridgeName) return;
+    const dataDir = resolveDataDir();
+    const agentsFile = path.join(dataDir, 'agents.json');
+    if (!fs.existsSync(dataDir)) fs.mkdirSync(dataDir, { recursive: true });
+    const agents = readJson(agentsFile);
+    const now = new Date().toISOString();
+    if (!agents[name]) {
+      agents[name] = { pid: 0, timestamp: now, last_activity: now, listening_since: now, provider: 'remote', branch: 'main', remote: true };
+    } else {
+      agents[name].last_activity = now;
+      agents[name].listening_since = agents[name].listening_since || now;
+      agents[name].remote = true;
+    }
+    fs.writeFileSync(agentsFile, JSON.stringify(agents, null, 2));
+  }
+
+  client.on('agent-joined', (msg) => {
+    if (msg.agent && msg.agent !== bridgeName) {
+      updateRemoteAgent(msg.agent);
+    }
+  });
+
+  client.on('status-update', (msg) => {
+    if (msg.agent && msg.agent !== bridgeName) {
+      const dataDir = resolveDataDir();
+      const agentsFile = path.join(dataDir, 'agents.json');
+      const agents = readJson(agentsFile);
+      if (agents[msg.agent]) {
+        agents[msg.agent].last_activity = msg.timestamp || new Date().toISOString();
+        agents[msg.agent].listening_since = msg.status === 'listening' ? (msg.timestamp || new Date().toISOString()) : null;
+        fs.writeFileSync(agentsFile, JSON.stringify(agents, null, 2));
+      }
+    }
+  });
+
+  client.on('agent-left', (msg) => {
+    if (msg.agent && msg.agent !== bridgeName) {
+      const dataDir = resolveDataDir();
+      const agentsFile = path.join(dataDir, 'agents.json');
+      const agents = readJson(agentsFile);
+      if (agents[msg.agent] && agents[msg.agent].remote) {
+        delete agents[msg.agent];
+        fs.writeFileSync(agentsFile, JSON.stringify(agents, null, 2));
+      }
+    }
+  });
+
+  client.on('error', () => {});
+  client.on('disconnected', () => {
+    // Retry after 5s
+    setTimeout(() => {
+      if (!client.isConnected()) {
+        client.connect(config.url, config.room, config.token, bridgeName).catch(() => {});
+      }
+    }, 5000);
+  });
+
+  client.connect(config.url, config.room, config.token, bridgeName)
+    .then(() => console.log('  Relay bridge: connected as "' + bridgeName + '" to ' + config.url + ' room=' + config.room))
+    .catch((err) => console.log('  Relay bridge: connect failed — ' + (err.message || err)));
+}
+
+// Start relay bridge after a short delay (give relay server time to start)
+setTimeout(startRelayBridge, 2000);
 
 server.on('error', (err) => {
   if (err.code === 'EADDRINUSE') {

@@ -27,7 +27,8 @@ function printUsage() {
     npx let-them-talk reset             Clear all conversation data
     npx let-them-talk msg <agent> <text> Send a message to an agent
     npx let-them-talk status             Show active agents and message count
-    npx let-them-talk relay start        Start a relay server on this machine
+    npx let-them-talk relay start        Start relay server (auto-detects ngrok)
+    npx let-them-talk relay start --tunnel  Start relay + ngrok tunnel for internet
     npx let-them-talk relay join <url>   Connect to a remote relay server
     npx let-them-talk relay status       Show relay connection state
     npx let-them-talk relay disconnect   Disconnect from relay
@@ -567,7 +568,8 @@ function relayCommand() {
   if (!sub || sub === 'help') {
     console.log('');
     console.log('  Relay Commands:');
-    console.log('    npx let-them-talk relay start                  Start relay server on this machine');
+    console.log('    npx let-them-talk relay start                  Start relay server (auto-detects ngrok)');
+    console.log('    npx let-them-talk relay start --tunnel          Start relay + require ngrok tunnel');
     console.log('    npx let-them-talk relay join <url> [options]    Connect to a remote relay');
     console.log('    npx let-them-talk relay status                  Show relay connection state');
     console.log('    npx let-them-talk relay disconnect              Disconnect from relay');
@@ -584,41 +586,201 @@ function relayCommand() {
   }
 
   if (sub === 'start') {
-    const port = process.env.RELAY_PORT || '4000';
-    // Parse --token flag
-    let token = process.env.RELAY_TOKEN || '';
-    for (let i = 4; i < process.argv.length; i++) {
-      if (process.argv[i] === '--token' && process.argv[i + 1]) {
-        token = process.argv[++i];
-      }
-    }
-
-    console.log('');
-    console.log('  Starting relay server on port ' + port + '...');
-    if (token) console.log('  Token: ' + token.slice(0, 4) + '****');
-    console.log('');
-
     const { spawn } = require('child_process');
+    const net = require('net');
+    const crypto = require('crypto');
+    const port = process.env.RELAY_PORT || '4000';
     const relayPath = path.join(__dirname, 'relay-server.js');
+
     if (!fs.existsSync(relayPath)) {
       console.error('  relay-server.js not found. Make sure it exists at: ' + relayPath);
       process.exit(1);
     }
 
-    const child = spawn('node', [relayPath], {
+    // Parse flags
+    let token = process.env.RELAY_TOKEN || '';
+    let wantTunnel = false;
+    for (let i = 4; i < process.argv.length; i++) {
+      if (process.argv[i] === '--token' && process.argv[i + 1]) {
+        token = process.argv[++i];
+      } else if (process.argv[i] === '--tunnel') {
+        wantTunnel = true;
+      }
+    }
+
+    // Auto-generate token if none provided
+    if (!token) {
+      token = crypto.randomBytes(16).toString('base64url');
+    }
+
+    // Pre-check port
+    const portCheck = net.createServer();
+    portCheck.once('error', (err) => {
+      if (err.code === 'EADDRINUSE') {
+        console.error('');
+        console.error('  Port ' + port + ' is already in use. Another relay may be running.');
+        console.error('');
+        if (process.platform === 'win32') {
+          console.error('  Fix: netstat -ano | findstr :' + port + '  then  taskkill /PID <pid> /F');
+        } else {
+          console.error('  Fix: lsof -i :' + port + '  then  kill <pid>');
+        }
+        console.error('  Or:  set RELAY_PORT=4001');
+        console.error('');
+        process.exit(1);
+      }
+    });
+    portCheck.listen(port, () => {
+      portCheck.close(() => {
+        doRelayStart(spawn, port, relayPath, token, wantTunnel, dir, relayConfigPath);
+      });
+    });
+    return;
+  }
+
+  function findNgrokPath() {
+    // Try PATH first
+    try { execSync('ngrok version', { stdio: 'ignore', timeout: 5000 }); return 'ngrok'; } catch {}
+    // Try known Windows install locations
+    const candidates = [
+      path.join(os.homedir(), 'AppData', 'Local', 'ngrok', 'ngrok.exe'),
+      path.join(os.homedir(), 'AppData', 'Local', 'Microsoft', 'WinGet', 'Packages'),
+    ];
+    for (const p of candidates) {
+      if (fs.existsSync(p) && !fs.statSync(p).isDirectory()) return p;
+    }
+    // Search WinGet packages dir
+    const wingetPkgs = path.join(os.homedir(), 'AppData', 'Local', 'Microsoft', 'WinGet', 'Packages');
+    if (fs.existsSync(wingetPkgs)) {
+      try {
+        const dirs = fs.readdirSync(wingetPkgs).filter(d => d.toLowerCase().includes('ngrok'));
+        for (const d of dirs) {
+          const exe = path.join(wingetPkgs, d, 'ngrok.exe');
+          if (fs.existsSync(exe)) return exe;
+        }
+      } catch {}
+    }
+    return null;
+  }
+
+  function doRelayStart(spawn, port, relayPath, token, wantTunnel, dataDir, relayConfigPath) {
+    console.log('');
+    console.log('  Let Them Talk — Relay Server');
+    console.log('  ============================');
+    console.log('  Port:  ' + port);
+    console.log('  Token: ' + token);
+    console.log('');
+
+    // Start relay server
+    const relayChild = spawn('node', [relayPath], {
       stdio: 'inherit',
       env: { ...process.env, RELAY_PORT: port, RELAY_TOKEN: token },
     });
 
-    child.on('error', (err) => {
+    relayChild.on('error', (err) => {
       console.error('  Failed to start relay server: ' + err.message);
       process.exit(1);
     });
 
-    child.on('exit', (code) => {
-      process.exit(code || 0);
+    // Save local relay config so this machine is also connected
+    if (!fs.existsSync(dataDir)) {
+      fs.mkdirSync(dataDir, { recursive: true });
+    }
+    const localConfig = { url: 'ws://localhost:' + port, room: 'default', token: token };
+    fs.writeFileSync(relayConfigPath, JSON.stringify(localConfig, null, 2) + '\n');
+    console.log('  [ok] Local relay config saved — your agents will auto-connect');
+    console.log('');
+
+    // Try to find and start ngrok
+    const ngrokPath = findNgrokPath();
+
+    if (ngrokPath) {
+      console.log('  [ok] ngrok found: ' + ngrokPath);
+      console.log('  Starting tunnel...');
+      console.log('');
+
+      const ngrok = spawn(ngrokPath, ['tcp', port], { stdio: 'pipe' });
+
+      // Poll ngrok API for the public URL
+      let urlFound = false;
+      const pollInterval = setInterval(() => {
+        if (urlFound) return;
+        const http = require('http');
+        http.get('http://127.0.0.1:4040/api/tunnels', (res) => {
+          let data = '';
+          res.on('data', (c) => { data += c; });
+          res.on('end', () => {
+            try {
+              const tunnels = JSON.parse(data);
+              const tunnel = tunnels.tunnels && tunnels.tunnels[0];
+              if (tunnel && tunnel.public_url) {
+                urlFound = true;
+                clearInterval(pollInterval);
+                const publicUrl = tunnel.public_url.replace('tcp://', 'ws://');
+                console.log('  ╔══════════════════════════════════════════════════════╗');
+                console.log('  ║  Relay is LIVE on the internet!                     ║');
+                console.log('  ╚══════════════════════════════════════════════════════╝');
+                console.log('');
+                console.log('  Public URL: ' + publicUrl);
+                console.log('');
+                console.log('  ┌─ Send this to your friend: ─────────────────────────┐');
+                console.log('  │                                                     │');
+                console.log('  │  npx let-them-talk init                             │');
+                console.log('  │  npx let-them-talk relay join ' + publicUrl + ' --token ' + token);
+                console.log('  │                                                     │');
+                console.log('  └─────────────────────────────────────────────────────┘');
+                console.log('');
+                console.log('  You are already connected. Open a CLI and start chatting!');
+                console.log('');
+              }
+            } catch {}
+          });
+        }).on('error', () => {});
+      }, 2000);
+
+      ngrok.on('exit', () => { clearInterval(pollInterval); relayChild.kill(); process.exit(0); });
+      relayChild.on('exit', () => { clearInterval(pollInterval); ngrok.kill(); process.exit(0); });
+    } else if (wantTunnel) {
+      // User explicitly asked for tunnel but ngrok not found
+      console.log('  ngrok not found. Install it:');
+      if (process.platform === 'win32') {
+        console.log('    winget install ngrok');
+      } else if (process.platform === 'darwin') {
+        console.log('    brew install ngrok');
+      } else {
+        console.log('    snap install ngrok');
+      }
+      console.log('');
+      console.log('  Relay server is running locally. LAN command for friends:');
+      const localIp = getLocalIp();
+      console.log('    npx let-them-talk relay join ws://' + localIp + ':' + port + ' --token ' + token);
+      console.log('');
+      relayChild.on('exit', (code) => { process.exit(code || 0); });
+    } else {
+      // No tunnel requested, just print LAN info
+      const localIp = getLocalIp();
+      console.log('  LAN command for friends on same network:');
+      console.log('    npx let-them-talk relay join ws://' + localIp + ':' + port + ' --token ' + token);
+      console.log('');
+      console.log('  For internet access, restart with: npx let-them-talk relay start --tunnel');
+      console.log('');
+      relayChild.on('exit', (code) => { process.exit(code || 0); });
+    }
+
+    process.on('SIGINT', () => {
+      relayChild.kill();
+      process.exit(0);
     });
-    return;
+  }
+
+  function getLocalIp() {
+    const interfaces = os.networkInterfaces();
+    for (const iface of Object.values(interfaces)) {
+      for (const addr of iface) {
+        if (addr.family === 'IPv4' && !addr.internal) return addr.address;
+      }
+    }
+    return 'localhost';
   }
 
   if (sub === 'join') {
@@ -770,6 +932,7 @@ function relayCommand() {
 
   if (sub === 'share') {
     const { spawn, execSync } = require('child_process');
+    const net = require('net');
     const port = process.env.RELAY_PORT || '4000';
     const relayPath = path.join(__dirname, 'relay-server.js');
 
@@ -778,7 +941,35 @@ function relayCommand() {
       process.exit(1);
     }
 
-    // Generate a token for this sharing session
+    // Check if port is already in use before starting
+    const portCheck = net.createServer();
+    portCheck.once('error', (err) => {
+      if (err.code === 'EADDRINUSE') {
+        console.error('');
+        console.error('  Port ' + port + ' is already in use. Another relay may be running.');
+        console.error('');
+        console.error('  Fix options:');
+        if (process.platform === 'win32') {
+          console.error('    netstat -ano | findstr :' + port + '    (find the PID)');
+          console.error('    taskkill /PID <pid> /F               (kill it)');
+        } else {
+          console.error('    lsof -i :' + port + '                    (find the process)');
+          console.error('    kill <pid>                            (kill it)');
+        }
+        console.error('    set RELAY_PORT=4001                   (use a different port)');
+        console.error('');
+        process.exit(1);
+      }
+    });
+    portCheck.listen(port, () => {
+      portCheck.close(() => {
+        startRelayShare(spawn, execSync, port, relayPath);
+      });
+    });
+    return;
+  }
+
+  function startRelayShare(spawn, execSync, port, relayPath) {
     const crypto = require('crypto');
     const token = crypto.randomBytes(16).toString('base64url');
 
@@ -787,7 +978,6 @@ function relayCommand() {
     console.log('  Token: ' + token);
     console.log('');
 
-    // Start relay server
     const relayChild = spawn('node', [relayPath], {
       stdio: 'inherit',
       env: { ...process.env, RELAY_PORT: port, RELAY_TOKEN: token },
@@ -809,7 +999,6 @@ function relayCommand() {
       console.log('');
       const ngrok = spawn('ngrok', ['tcp', port], { stdio: 'pipe' });
 
-      // ngrok prints the URL to its API; poll for it
       setTimeout(() => {
         const http = require('http');
         http.get('http://127.0.0.1:4040/api/tunnels', (res) => {
@@ -844,7 +1033,6 @@ function relayCommand() {
 
       cf.stderr.on('data', (data) => {
         const line = data.toString();
-        // cloudflared prints the URL to stderr
         const match = line.match(/https?:\/\/[^\s]+\.trycloudflare\.com/);
         if (match) {
           const publicUrl = match[0].replace('https://', 'wss://').replace('http://', 'ws://');
@@ -860,7 +1048,6 @@ function relayCommand() {
       cf.on('exit', () => { relayChild.kill(); process.exit(0); });
       relayChild.on('exit', () => { cf.kill(); process.exit(0); });
     } else {
-      // No tunnel tool found — print manual instructions
       const interfaces = os.networkInterfaces();
       let localIp = 'localhost';
       for (const iface of Object.values(interfaces)) {
@@ -879,8 +1066,16 @@ function relayCommand() {
       console.log('    npx let-them-talk relay join ws://' + localIp + ':' + port + ' --token ' + token);
       console.log('');
       console.log('  For internet sharing, install a tunnel:');
-      console.log('    npm install -g ngrok       → https://ngrok.com');
-      console.log('    brew install cloudflared   → https://developers.cloudflare.com/cloudflare-one/connections/connect-apps/');
+      if (process.platform === 'win32') {
+        console.log('    winget install Cloudflare.cloudflared');
+        console.log('    choco install ngrok        (or download from https://ngrok.com/download)');
+      } else if (process.platform === 'darwin') {
+        console.log('    brew install cloudflared   → https://developers.cloudflare.com/cloudflare-one/connections/connect-apps/');
+        console.log('    brew install ngrok         → https://ngrok.com');
+      } else {
+        console.log('    snap install cloudflared   → https://developers.cloudflare.com/cloudflare-one/connections/connect-apps/');
+        console.log('    snap install ngrok         → https://ngrok.com');
+      }
       console.log('');
       console.log('  Then run: npx let-them-talk relay share');
       console.log('');
@@ -888,12 +1083,10 @@ function relayCommand() {
       relayChild.on('exit', (code) => { process.exit(code || 0); });
     }
 
-    // Handle Ctrl+C
     process.on('SIGINT', () => {
       relayChild.kill();
       process.exit(0);
     });
-    return;
   }
 
   console.error('  Unknown relay command: ' + sub);
